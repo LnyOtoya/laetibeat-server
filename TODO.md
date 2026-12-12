@@ -1,7 +1,7 @@
 # Laetibeat Server TODO
 
 > 创建：2026-12-12
-> 状态：M0 骨架已建立，开始 M1（Subsonic 垂直切片）
+> 状态：M1（Subsonic 垂直切片）已通过真实 Navidrome 0.64.2 验证；准备进入 M2。
 > 上游项目：`../laetibeat`（Flutter + Rust 客户端，保持不动）
 
 ## 1. 项目定位
@@ -84,12 +84,26 @@ crates/
 
 ### M1：Subsonic 垂直切片（当前）
 
-- [ ] 用真实 Navidrome 验证 `/v1/search`、`/v1/playback/resolve`、`/v1/stream`。
-- [ ] 验证 Range 拖动和 `ffprobe`。
-- [ ] 补 `track` 详情（目前是默认 `not_implemented`）。
-- [ ] 补封面代理 `/v1/cover/{ref}`，不要把带凭据的上游 URL 给客户端。
-- [ ] Subsonic 搜索分页（当前 `search3` 封装没有 offset）。
+- [x] 用真实 Navidrome 验证 `/v1/search`、`/v1/playback/resolve`、`/v1/stream`。
+- [x] 验证 Range 拖动和 `ffprobe`。
+- [x] 补 `track` 详情（`getSong`，Subsonic 已实现）。
+- [x] 补封面代理 `/v1/cover/{ref}`，不要把带凭据的上游 URL 给客户端。
+- [x] Subsonic 搜索分页（`search3_page` + offset）。
+- [x] 聚合搜索的 partial / source filter 单元测试。
+- [x] 验证 direct / proxy 策略：局域网 HTTP Navidrome 直连 `enforce_https=false`；`delivery=proxy` 不返回直链。
+- [ ] 封面代理目前要求 Bearer；图片加载器不方便设置 header，后续加短期签名 URL。
 - [ ] 给 `laetibeat_remote` 的全局 client 注册表加一层 server 侧生命周期管理。
+
+M1 验证记录（2026-12-12）：
+
+- Navidrome `0.64.2`，OpenSubsonic 开启，token 鉴权。
+- `/v1/sources` 返回 `online=true / authenticated=true`。
+- `/v1/search` 中文关键词可返回 songs/albums；offset 分页生效。
+- `/v1/tracks/{ref}`、`/v1/tracks/{ref}/lyrics` 返回正常。
+- `/v1/cover/{ref}` 返回 JPEG，300x300，`private, max-age=3600`；无 Bearer 返回 401。
+- `/v1/stream/{token}`：HEAD 200，Range 206，`ffprobe` 识别 FLAC / 288s / 34MB。
+- `delivery=auto|direct` 返回 direct + proxy；`delivery=proxy` 省略 direct 直链。
+- 直链和代理流均支持 Range。
 
 ### M2：网易云 host + 代理
 
@@ -204,13 +218,17 @@ GET  /v1/stream/{token}
 
 ## 6. 已知 TODO / FIXME
 
-- [ ] `TrackRef` 编码目前依赖 source_id/native_id 不含 NUL；配置层需要校验。
+- [x] 配置层校验 source id：非空、唯一、不含 NUL。
+- [ ] `TrackRef` 编码仍假设平台 native_id 不含 NUL；编码前可再校验一次。
 - [ ] `SourceError` 的 `request_id`、`details` 还没有。
-- [ ] `Auth` 不是 constant-time；只有单 token。
+- [x] `Auth` 已改为 constant-time 比较。
+- [ ] `Auth` 仍只有单 token，没有用户/API key 模型。
 - [ ] stream token 存在内存，重启失效；后续改 HMAC 或 SQLite。
 - [ ] `/v1/stream` 目前没有并发上限、超时和访问日志脱敏。
 - [ ] 上游 403/过期 URL 还没有自动重解析。
-- [ ] Subsonic 封面、歌词缓存、搜索 offset 未补。
+- [ ] Subsonic 歌词缓存未补；封面代理和搜索 offset 已补。
+- [ ] 封面代理目前要求 Bearer；后续改成短期签名 URL，方便 `<img>` / 原生图片加载器。
+- [ ] `direct` 播放 URL 可能包含上游凭据（如 Navidrome `u/t/s`）；客户端必须按 secret 处理，不能写日志；`delivery=proxy` 已省略 direct。
 - [ ] Online 搜索一次发三个请求（song/album/playlist），后续可并行或合并 host 端点。
 - [ ] `OnlineSource::status` 依赖 host 的 `platform_statuses`；host 不可用时返回 offline。
 - [ ] `laetibeat_remote` 使用全局注册表，config reload 后会残留旧 client。
@@ -244,3 +262,7 @@ GET  /v1/stream/{token}
 ## 9. 变更记录
 
 - 2026-12-12：创建仓库骨架；复制三个 MIT crate；实现 domain/sources/service/server 最小链路；添加配置示例、smoke 脚本和本 TODO。
+- 2026-12-12：M1 代码闭环：Subsonic `search3_page` 分页、`get_song` 单曲详情、`/v1/cover/{ref}` 封面代理；补 domain / service / remote 单元测试。
+- 2026-12-12：安全/配置加固：source id 唯一/非空/无 NUL 校验；Bearer token 改为 constant-time 比较；补 auth/config 单元测试。
+- 2026-12-12：M1 通过真实 Navidrome 0.64.2 验证（搜索/详情/歌词/封面/HEAD/Range/FLAC/direct+proxy）。修复：Subsonic 局域网 HTTP 直连不再强制 HTTPS；`delivery=proxy` 不再返回带凭据的直链。
+- 2026-12-12：补 playback policy 单元测试：`delivery=proxy` 省略 direct；`auto` 使用 adapter 的 `enforce_https`。

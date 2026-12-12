@@ -42,6 +42,14 @@ pub trait MusicSource: Send + Sync {
         ))
     }
 
+    /// 返回封面字节。客户端通过服务端封面代理访问，不直接接触上游凭据。
+    async fn cover(&self, cover_id: &str, size: Option<i32>) -> Result<Vec<u8>, SourceError> {
+        let _ = (cover_id, size);
+        Err(SourceError::not_implemented(
+            "cover art is not implemented for this source",
+        ))
+    }
+
     async fn resolve(
         &self,
         native_id: &str,

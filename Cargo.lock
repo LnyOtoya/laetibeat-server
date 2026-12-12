@@ -1191,6 +1191,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "subtle",
  "tokio",
  "toml",
  "tracing",
@@ -1202,6 +1203,7 @@ dependencies = [
 name = "laetibeat-service"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "futures",
  "laetibeat-domain",
  "serde_json",

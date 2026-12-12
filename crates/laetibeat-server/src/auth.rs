@@ -1,4 +1,5 @@
 use axum::http::{header::AUTHORIZATION, HeaderMap};
+use subtle::ConstantTimeEq;
 
 use crate::error::ApiError;
 
@@ -29,11 +30,42 @@ impl Auth {
             .unwrap_or_default()
             .trim();
 
-        // TODO: 换成 constant-time 比较。
-        if provided == expected {
+        let matches: bool = provided.as_bytes().ct_eq(expected.as_bytes()).into();
+        if matches {
             Ok(())
         } else {
             Err(ApiError::unauthorized("invalid or missing bearer token"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers_with(value: &'static str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static(value));
+        headers
+    }
+
+    #[test]
+    fn allows_all_when_no_token_is_configured() {
+        let auth = Auth::new(None);
+        assert!(auth.check(&HeaderMap::new()).is_ok());
+    }
+
+    #[test]
+    fn accepts_matching_bearer_token() {
+        let auth = Auth::new(Some("dev".to_string()));
+        assert!(auth.check(&headers_with("Bearer dev")).is_ok());
+    }
+
+    #[test]
+    fn rejects_wrong_or_missing_token() {
+        let auth = Auth::new(Some("dev".to_string()));
+        assert!(auth.check(&headers_with("Bearer nope")).is_err());
+        assert!(auth.check(&HeaderMap::new()).is_err());
     }
 }

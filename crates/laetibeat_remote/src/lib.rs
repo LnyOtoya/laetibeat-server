@@ -218,6 +218,20 @@ pub fn ping(source_id: &str) -> Result<RemoteServerInfo, String> {
     Ok(map_server_info(info))
 }
 
+/// 获取单曲详情 (getSong)。
+pub fn get_song(source_id: &str, track_id: &str) -> Result<RemoteTrack, String> {
+    let track_id = track_id.trim();
+    if track_id.is_empty() {
+        return Err("歌曲 ID 不能为空".to_string());
+    }
+
+    let client = client(source_id)?;
+    let song = runtime()?
+        .block_on(client.get_song(track_id))
+        .map_err(map_err)?;
+    Ok(map_track(song))
+}
+
 /// 生成带鉴权的播放地址。
 /// URL 含凭据,不持久化,每次播放前重新生成。
 pub fn stream_url(source_id: &str, track_id: &str) -> Result<String, String> {
@@ -525,6 +539,30 @@ pub fn search3(
     album_count: i32,
     song_count: i32,
 ) -> Result<RemoteSearchResult, String> {
+    search3_page(
+        source_id,
+        query,
+        artist_count,
+        album_count,
+        song_count,
+        0,
+        0,
+        0,
+    )
+}
+
+/// 带 offset 的 search3，供服务端分页使用。
+#[allow(clippy::too_many_arguments)]
+pub fn search3_page(
+    source_id: &str,
+    query: &str,
+    artist_count: i32,
+    album_count: i32,
+    song_count: i32,
+    artist_offset: i32,
+    album_offset: i32,
+    song_offset: i32,
+) -> Result<RemoteSearchResult, String> {
     let query = query.trim();
     if query.is_empty() {
         return Ok(RemoteSearchResult::default());
@@ -534,7 +572,10 @@ pub fn search3(
     let options = Search3Options::new()
         .artist_count(artist_count)
         .album_count(album_count)
-        .song_count(song_count);
+        .song_count(song_count)
+        .artist_offset(artist_offset)
+        .album_offset(album_offset)
+        .song_offset(song_offset);
     let result = runtime()?
         .block_on(client.search3(query, &options))
         .map_err(map_err)?;
@@ -700,6 +741,24 @@ mod tests {
         assert!(result.artists.is_empty());
         assert!(result.albums.is_empty());
         assert!(result.tracks.is_empty());
+    }
+
+    #[test]
+    fn empty_search_page_does_not_require_client() {
+        let result = search3_page("missing-source", "   ", 10, 10, 10, 0, 0, 0).unwrap();
+        assert!(result.artists.is_empty());
+        assert!(result.albums.is_empty());
+        assert!(result.tracks.is_empty());
+    }
+
+    #[test]
+    fn get_song_requires_configured_source() {
+        assert!(get_song("missing-source", "song-id").is_err());
+    }
+
+    #[test]
+    fn get_song_rejects_empty_id() {
+        assert!(get_song("missing-source", "   ").is_err());
     }
 }
 

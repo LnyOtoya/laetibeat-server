@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -23,6 +24,20 @@ impl AppConfig {
     }
 
     pub fn build_sources(&self) -> anyhow::Result<Vec<Arc<dyn MusicSource>>> {
+        let mut seen = HashSet::new();
+        for source in &self.sources {
+            let id = source.id();
+            if id.trim().is_empty() {
+                anyhow::bail!("source id cannot be empty");
+            }
+            if id.contains('\0') {
+                anyhow::bail!("source id cannot contain NUL: {id:?}");
+            }
+            if !seen.insert(id.to_string()) {
+                anyhow::bail!("duplicate source id: {id}");
+            }
+        }
+
         let mut sources: Vec<Arc<dyn MusicSource>> = Vec::new();
 
         for source in &self.sources {
@@ -176,6 +191,17 @@ pub enum SourceConfig {
     },
 }
 
+impl SourceConfig {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Subsonic { id, .. }
+            | Self::Netease { id, .. }
+            | Self::Qq { id, .. }
+            | Self::Lx { id, .. } => id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubsonicAuth {
@@ -228,4 +254,50 @@ fn resolve_optional_secret(secret: &Option<String>, secret_env: &Option<String>)
         }
     }
     secret.clone().filter(|value| !value.trim().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn netease(id: &str) -> SourceConfig {
+        SourceConfig::Netease {
+            id: id.to_string(),
+            name: None,
+            base_url: "http://127.0.0.1:1".to_string(),
+            token: None,
+            token_env: None,
+        }
+    }
+
+    fn config_with(sources: Vec<SourceConfig>) -> AppConfig {
+        AppConfig {
+            server: ServerConfig::default(),
+            sources,
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_source_ids() {
+        let config = config_with(vec![netease("same"), netease("same")]);
+        assert!(config.build_sources().is_err());
+    }
+
+    #[test]
+    fn rejects_empty_source_id() {
+        let config = config_with(vec![netease("   ")]);
+        assert!(config.build_sources().is_err());
+    }
+
+    #[test]
+    fn rejects_nul_in_source_id() {
+        let config = config_with(vec![netease("bad\0id")]);
+        assert!(config.build_sources().is_err());
+    }
+
+    #[test]
+    fn accepts_unique_source_ids() {
+        let config = config_with(vec![netease("a"), netease("b")]);
+        assert_eq!(config.build_sources().unwrap().len(), 2);
+    }
 }

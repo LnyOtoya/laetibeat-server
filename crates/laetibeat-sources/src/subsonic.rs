@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use laetibeat_domain::{
-    AlbumSummary, ArtistSummary, LyricDocument, MusicSource, PlaybackOrigin, ResolvedAudio,
-    SearchResult, SourceCapabilities, SourceError, SourceKind, SourceStatus, TrackRef,
-    TrackSummary,
+    encode_pair, AlbumSummary, ArtistSummary, LyricDocument, MusicSource, PlaybackOrigin,
+    ResolvedAudio, SearchResult, SourceCapabilities, SourceError, SourceKind, SourceStatus,
+    TrackRef, TrackSummary,
 };
 use laetibeat_remote::{self as remote, RemoteAlbum, RemoteArtist, RemoteTrack, SubsonicConfig};
 
@@ -35,6 +35,10 @@ impl SubsonicSource {
         })
     }
 
+    fn cover_url(&self, cover_id: &str) -> String {
+        format!("/v1/cover/{}", encode_pair(&self.id, cover_id))
+    }
+
     fn map_track(&self, track: &RemoteTrack) -> TrackSummary {
         TrackSummary {
             reference: TrackRef::new(&self.id, &track.id),
@@ -46,8 +50,7 @@ impl SubsonicSource {
             album: track.album.clone(),
             album_id: track.album_id.clone(),
             artist_id: track.artist_id.clone(),
-            // TODO: 通过服务端 cover proxy 暴露，而不是把带凭据的 URL 给客户端。
-            cover_url: None,
+            cover_url: track.cover_id.as_deref().map(|id| self.cover_url(id)),
             duration_ms: track.duration_seconds.max(0) as u64 * 1000,
             bitrate: track.bit_rate.map(|value| value as u32),
             is_vip: false,
@@ -62,7 +65,7 @@ impl SubsonicSource {
             id: album.id.clone(),
             title: album.title.clone(),
             artist: album.artist.clone(),
-            cover_url: None,
+            cover_url: album.cover_id.as_deref().map(|id| self.cover_url(id)),
             track_count: album.song_count.map(|value| value.max(0) as u32),
             year: album.year,
         }
@@ -74,7 +77,7 @@ impl SubsonicSource {
             source_kind: SourceKind::Subsonic,
             id: artist.id.clone(),
             name: artist.name.clone(),
-            cover_url: None,
+            cover_url: artist.cover_id.as_deref().map(|id| self.cover_url(id)),
             album_count: artist.album_count.map(|value| value.max(0) as u32),
         }
     }
@@ -83,12 +86,13 @@ impl SubsonicSource {
         &self,
         query: &str,
         limit: u32,
-        _offset: u32,
+        offset: u32,
     ) -> Result<SearchResult, SourceError> {
-        // OpenSubsonic search3 当前封装没有 offset；分页先由客户端按 limit 控制。
         let limit = limit.max(1) as i32;
-        let result = remote::search3(&self.id, query, limit, limit, limit)
-            .map_err(|error| SourceError::upstream(error).with_source(self.id.clone()))?;
+        let offset = offset as i32;
+        let result =
+            remote::search3_page(&self.id, query, limit, limit, limit, offset, offset, offset)
+                .map_err(|error| SourceError::upstream(error).with_source(self.id.clone()))?;
 
         Ok(SearchResult {
             tracks: result
@@ -110,6 +114,17 @@ impl SubsonicSource {
         })
     }
 
+    fn track_blocking(&self, native_id: &str) -> Result<TrackSummary, SourceError> {
+        let track = remote::get_song(&self.id, native_id)
+            .map_err(|error| SourceError::upstream(error).with_source(self.id.clone()))?;
+        Ok(self.map_track(&track))
+    }
+
+    fn cover_blocking(&self, cover_id: &str, size: Option<i32>) -> Result<Vec<u8>, SourceError> {
+        remote::get_cover_art(&self.id, cover_id, size)
+            .map_err(|error| SourceError::upstream(error).with_source(self.id.clone()))
+    }
+
     fn resolve_blocking(&self, native_id: &str) -> Result<ResolvedAudio, SourceError> {
         let url = remote::stream_url(&self.id, native_id).map_err(|error| {
             SourceError::playback_unavailable(error).with_source(self.id.clone())
@@ -123,6 +138,7 @@ impl SubsonicSource {
             is_preview: false,
             headers: BTreeMap::new(),
             direct_safe: true,
+            enforce_https: false,
             expires_at_ms: None,
             seekable: true,
             origin: PlaybackOrigin::Native,
@@ -212,6 +228,22 @@ impl MusicSource for SubsonicSource {
         tokio::task::spawn_blocking(move || this.search_blocking(&query, limit, offset))
             .await
             .map_err(|error| SourceError::internal(format!("search task failed: {error}")))?
+    }
+
+    async fn track(&self, native_id: &str) -> Result<TrackSummary, SourceError> {
+        let this = self.clone();
+        let native_id = native_id.to_string();
+        tokio::task::spawn_blocking(move || this.track_blocking(&native_id))
+            .await
+            .map_err(|error| SourceError::internal(format!("track task failed: {error}")))?
+    }
+
+    async fn cover(&self, cover_id: &str, size: Option<i32>) -> Result<Vec<u8>, SourceError> {
+        let this = self.clone();
+        let cover_id = cover_id.to_string();
+        tokio::task::spawn_blocking(move || this.cover_blocking(&cover_id, size))
+            .await
+            .map_err(|error| SourceError::internal(format!("cover task failed: {error}")))?
     }
 
     async fn lyrics(&self, native_id: &str) -> Result<LyricDocument, SourceError> {

@@ -94,6 +94,11 @@ pub struct ResolvedAudio {
     pub headers: BTreeMap<String, String>,
     /// 适配器判断该 URL 是否适合客户端直连。
     pub direct_safe: bool,
+    /// 直连时是否必须把 HTTP 升级为 HTTPS。
+    ///
+    /// 在线平台通常需要；局域网 HTTP Navidrome 不能升级，否则直连会失败。
+    #[serde(default)]
+    pub enforce_https: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
     pub seekable: bool,

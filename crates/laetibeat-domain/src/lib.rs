@@ -10,7 +10,7 @@ pub mod playback;
 pub mod source;
 
 pub use error::{ErrorCode, SourceError};
-pub use ids::{IdError, TrackRef};
+pub use ids::{decode_pair, encode_pair, IdError, TrackRef};
 pub use model::{
     AlbumSummary, ArtistSummary, LyricDocument, PlaylistSummary, SearchGroup, SearchGroupStatus,
     SearchResponse, SearchResult, SourceCapabilities, SourceInfo, SourceKind, SourceStatus,

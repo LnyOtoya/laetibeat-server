@@ -121,3 +121,121 @@ impl SourceRegistry {
         SearchResponse { groups, partial }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use laetibeat_domain::{
+        ErrorCode, SearchResult, SourceCapabilities, SourceKind, TrackRef, TrackSummary,
+    };
+
+    struct FakeSource {
+        id: &'static str,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl MusicSource for FakeSource {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn name(&self) -> &str {
+            self.id
+        }
+
+        fn kind(&self) -> SourceKind {
+            SourceKind::Unknown
+        }
+
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::default()
+        }
+
+        async fn status(&self) -> SourceStatus {
+            SourceStatus::online()
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            _limit: u32,
+            _offset: u32,
+        ) -> Result<SearchResult, SourceError> {
+            if self.fail {
+                return Err(SourceError::upstream("boom"));
+            }
+
+            Ok(SearchResult {
+                tracks: vec![TrackSummary {
+                    reference: TrackRef::new(self.id, "1"),
+                    source_id: self.id.to_string(),
+                    source_kind: SourceKind::Unknown,
+                    native_id: "1".to_string(),
+                    title: "title".to_string(),
+                    artist: "artist".to_string(),
+                    album: "album".to_string(),
+                    album_id: None,
+                    artist_id: None,
+                    cover_url: None,
+                    duration_ms: 0,
+                    bitrate: None,
+                    is_vip: false,
+                    extra: None,
+                }],
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn marks_partial_when_one_source_fails() {
+        let registry = SourceRegistry::new(vec![
+            Arc::new(FakeSource {
+                id: "ok",
+                fail: false,
+            }),
+            Arc::new(FakeSource {
+                id: "bad",
+                fail: true,
+            }),
+        ]);
+
+        let response = registry.search("query", None, 10, 0).await;
+        assert!(response.partial);
+        assert_eq!(response.groups.len(), 2);
+
+        let bad = response
+            .groups
+            .iter()
+            .find(|group| group.source_id == "bad")
+            .expect("bad group");
+        assert_eq!(bad.status, SearchGroupStatus::Error);
+        assert_eq!(
+            bad.error.as_ref().expect("error").code,
+            ErrorCode::UpstreamError
+        );
+    }
+
+    #[tokio::test]
+    async fn filters_sources() {
+        let registry = SourceRegistry::new(vec![
+            Arc::new(FakeSource {
+                id: "a",
+                fail: false,
+            }),
+            Arc::new(FakeSource {
+                id: "b",
+                fail: false,
+            }),
+        ]);
+
+        let response = registry
+            .search("query", Some(vec!["b".to_string()]), 10, 0)
+            .await;
+        assert!(!response.partial);
+        assert_eq!(response.groups.len(), 1);
+        assert_eq!(response.groups[0].source_id, "b");
+    }
+}

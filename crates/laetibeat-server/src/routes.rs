@@ -4,11 +4,11 @@ use axum::http::header::{
     ACCEPT, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
     IF_RANGE, LAST_MODIFIED, RANGE,
 };
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use laetibeat_domain::{Delivery, SourceInfo, TrackRef};
+use laetibeat_domain::{decode_pair, Delivery, SourceInfo, TrackRef};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -21,6 +21,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/search", get(search))
         .route("/v1/tracks/{reference}", get(track))
         .route("/v1/tracks/{reference}/lyrics", get(lyrics))
+        .route("/v1/cover/{reference}", get(cover))
         .route("/v1/playback/resolve", post(playback_resolve))
         .route("/v1/stream/{token}", get(stream))
         .with_state(state)
@@ -117,6 +118,63 @@ async fn lyrics(
         .await
         .map(Json)
         .map_err(ApiError::from_source)
+}
+
+#[derive(Debug, Deserialize)]
+struct CoverQuery {
+    #[serde(default)]
+    size: Option<i32>,
+}
+
+/// 封面代理。reference 是 base64url(`source_id\0cover_id`)。
+///
+/// TODO: 图片加载器不一定能设置 Bearer；后续可以换成短期签名 URL。
+async fn cover(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(reference): Path<String>,
+    Query(query): Query<CoverQuery>,
+) -> Result<Response, ApiError> {
+    state.auth.check(&headers)?;
+    let (source_id, cover_id) = decode_pair(&reference)
+        .map_err(|error| ApiError::bad_request(format!("invalid cover reference: {error}")))?;
+    let source = state
+        .registry
+        .get(&source_id)
+        .ok_or_else(|| ApiError::not_found(format!("source not configured: {source_id}")))?;
+
+    let bytes = source
+        .cover(&cover_id, query.size)
+        .await
+        .map_err(ApiError::from_source)?;
+    if bytes.is_empty() {
+        return Err(ApiError::not_found("cover art is empty"));
+    }
+
+    let content_type = image_content_type(&bytes);
+    let mut response = Response::new(Body::from(bytes));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    response.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    Ok(response)
+}
+
+fn image_content_type(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "image/webp"
+    } else {
+        "application/octet-stream"
+    }
 }
 
 #[derive(Debug, Deserialize)]

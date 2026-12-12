@@ -181,6 +181,7 @@ impl OnlineSource {
             is_preview: audio.is_preview,
             headers,
             direct_safe: true,
+            enforce_https: true,
             expires_at_ms: None,
             seekable: true,
             origin: PlaybackOrigin::Native,

@@ -123,15 +123,15 @@ impl PlaybackService {
             expires_at_ms: Some(expires_at_ms),
         };
 
-        let direct = if resolved.direct_safe {
-            let enforce_https = resolved.url.starts_with("http://");
+        // 客户端明确要求 proxy 时，不返回带凭据/headers 的上游直链。
+        let direct = if resolved.direct_safe && delivery != Delivery::Proxy {
             Some(DirectPlayback {
                 url: resolved.url.clone(),
                 headers: resolved.headers.clone(),
                 expires_at_ms: resolved.expires_at_ms,
                 seekable: resolved.seekable,
-                enforce_https,
-                requires_local_proxy: enforce_https || !resolved.headers.is_empty(),
+                enforce_https: resolved.enforce_https,
+                requires_local_proxy: resolved.enforce_https || !resolved.headers.is_empty(),
             })
         } else {
             None
@@ -184,4 +184,109 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use laetibeat_domain::{
+        MusicSource, ResolvedAudio, SearchResult, SourceCapabilities, SourceKind, SourceStatus,
+    };
+    use std::sync::Arc;
+
+    struct FakeSource;
+
+    #[async_trait]
+    impl MusicSource for FakeSource {
+        fn id(&self) -> &str {
+            "fake"
+        }
+
+        fn name(&self) -> &str {
+            "Fake"
+        }
+
+        fn kind(&self) -> SourceKind {
+            SourceKind::Subsonic
+        }
+
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::default()
+        }
+
+        async fn status(&self) -> SourceStatus {
+            SourceStatus::online()
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            _limit: u32,
+            _offset: u32,
+        ) -> Result<SearchResult, SourceError> {
+            Ok(SearchResult::default())
+        }
+
+        async fn resolve(
+            &self,
+            _native_id: &str,
+            _quality: Option<&str>,
+        ) -> Result<ResolvedAudio, SourceError> {
+            Ok(ResolvedAudio {
+                url: "http://example.test/audio.flac".to_string(),
+                direct_safe: true,
+                enforce_https: false,
+                seekable: true,
+                scrobble_eligible: true,
+                ..Default::default()
+            })
+        }
+    }
+
+    fn registry() -> SourceRegistry {
+        SourceRegistry::new(vec![Arc::new(FakeSource)])
+    }
+
+    #[tokio::test]
+    async fn proxy_request_omits_direct_url() {
+        let service = PlaybackService::new(StreamTokenStore::new(), "320k");
+        let plan = service
+            .resolve(
+                &registry(),
+                &TrackRef::new("fake", "1"),
+                None,
+                Delivery::Proxy,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(plan.preferred, DeliveryMode::Proxy);
+        assert!(plan.direct.is_none());
+        assert_eq!(plan.fallback, vec![DeliveryMode::Proxy]);
+        assert!(plan.proxy.is_some());
+    }
+
+    #[tokio::test]
+    async fn auto_uses_adapter_https_policy() {
+        let service = PlaybackService::new(StreamTokenStore::new(), "320k");
+        let plan = service
+            .resolve(
+                &registry(),
+                &TrackRef::new("fake", "1"),
+                None,
+                Delivery::Auto,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(plan.preferred, DeliveryMode::Direct);
+        let direct = plan.direct.expect("direct plan");
+        assert!(!direct.enforce_https);
+        assert!(!direct.requires_local_proxy);
+        assert_eq!(
+            plan.fallback,
+            vec![DeliveryMode::Direct, DeliveryMode::Proxy]
+        );
+    }
 }

@@ -27,3 +27,4 @@ anyhow.workspace = true
 http.workspace = true
 bytes.workspace = true
 futures.workspace = true
+subtle.workspace = true

@@ -46,6 +46,30 @@ impl<'de> Deserialize<'de> for TrackRef {
     }
 }
 
+/// 把 `(source_id, native_id)` 编码成 URL-safe 的不透明字符串。
+///
+/// 这个函数同时用于曲目引用和封面引用；调用方不要依赖内部结构。
+pub fn encode_pair(source_id: &str, native_id: &str) -> String {
+    let raw = format!("{source_id}\0{native_id}");
+    URL_SAFE_NO_PAD.encode(raw.as_bytes())
+}
+
+/// 解码 [`encode_pair`] 生成的字符串。
+pub fn decode_pair(value: &str) -> Result<(String, String), IdError> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(value)
+        .map_err(|error| IdError(format!("invalid ref: {error}")))?;
+    let raw =
+        String::from_utf8(bytes).map_err(|error| IdError(format!("invalid ref utf-8: {error}")))?;
+    let (source_id, native_id) = raw
+        .split_once('\0')
+        .ok_or_else(|| IdError("invalid ref shape".to_string()))?;
+    if source_id.is_empty() || native_id.is_empty() {
+        return Err(IdError("ref has empty component".to_string()));
+    }
+    Ok((source_id.to_string(), native_id.to_string()))
+}
+
 impl TrackRef {
     pub fn new(source_id: impl Into<String>, native_id: impl Into<String>) -> Self {
         Self {
@@ -59,22 +83,11 @@ impl TrackRef {
     /// 这里用 `\0` 分隔并用 base64url 编码。source_id 由服务端生成，native_id
     /// 来自平台；两者都不应包含 NUL。解码时会校验空值。
     pub fn encode(&self) -> String {
-        let raw = format!("{}\0{}", self.source_id, self.native_id);
-        URL_SAFE_NO_PAD.encode(raw.as_bytes())
+        encode_pair(&self.source_id, &self.native_id)
     }
 
     pub fn decode(value: &str) -> Result<Self, IdError> {
-        let bytes = URL_SAFE_NO_PAD
-            .decode(value)
-            .map_err(|error| IdError(format!("invalid track ref: {error}")))?;
-        let raw = String::from_utf8(bytes)
-            .map_err(|error| IdError(format!("invalid track ref utf-8: {error}")))?;
-        let (source_id, native_id) = raw
-            .split_once('\0')
-            .ok_or_else(|| IdError("invalid track ref shape".to_string()))?;
-        if source_id.is_empty() || native_id.is_empty() {
-            return Err(IdError("track ref has empty component".to_string()));
-        }
+        let (source_id, native_id) = decode_pair(value)?;
         Ok(Self::new(source_id, native_id))
     }
 }
