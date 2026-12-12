@@ -1,7 +1,7 @@
 # Laetibeat Server TODO
 
 > 创建：2026-12-12
-> 状态：M1/M2 已完成；M3 洛雪 fallback 与打磨已完成（歌词 fallback／resolution trace／脚本删除／队列限长）。下一步 M4 QQ 或 M9 Web 面板（UI 参考 ytspot）。
+> 状态：M1/M2/M3 已完成。M3 覆盖 fallback、歌词/封面、内置平台搜索、搜索结果播放、trace、脚本管理。下一步 M4 QQ 或 M9 Web 面板（UI 参考 ytspot）。
 > 上游项目：`../laetibeat`（Flutter + Rust 客户端，保持不动）
 
 ## 1. 项目定位
@@ -147,8 +147,9 @@ M2 验证记录（2026-12-12）：
 - [x] fallback token 刷新：`StreamTarget.fallback` 记录 platform + metadata。
 - [x] `PlaybackPlan.resolution_trace` 记录 `native` / `native_preview` / `lx_fallback` 与每步耗时。
 - [x] LX 歌词 fallback：`MusicSource::lyrics_fallback` + `POST /v1/tracks/{ref}/lyrics`（带 metadata）。
-- [ ] LX 封面 fallback。
-- [ ] LX 内置平台搜索。
+- [x] LX 封面 fallback：`MusicSource::cover_url_fallback` + `POST /v1/tracks/{ref}/cover`。
+- [x] LX 内置平台搜索：`GET /v1/sources/{id}/lx/search?platform=&q=&page=&limit=`。
+- [x] LX 搜索结果可直接播放：native id 编码为 `platform:track_id`，`resolve_with_metadata` 解析。
 - [ ] 多 worker 并发（当前每个 source 串行处理命令；队列已限长）。
 
 M3 验证记录（2026-12-12）：
@@ -162,6 +163,10 @@ M3 验证记录（2026-12-12）：
 - `resolution_trace` E2E：`native_preview (207ms)` → `lx_fallback (0ms)`，`source_id` 分别为 `netease-managed` / `lx-default`。
 - `POST /v1/tracks/{ref}/lyrics` 带 metadata 可用；LX lyric fallback 由单元测试覆盖（脚本声明 `lyric` action）。
 - `DELETE /v1/sources/{id}/lx/scripts/{script_id}` 返回 `{"removed":true}`，列表变空。
+- 封面 fallback E2E：无 `cover_url` 时返回脚本 pic URL；有 `cover_url` 时优先返回原 URL。
+- LX 搜索 E2E：`kw` 总命中 3292、`kg` 480、`tx` 2、`mg` 100；`wy` 当前返回 0（上游反爬/接口限制）。
+- LX 搜索结果播放：`kw:118990` → `origin=native`、`source_id=lx-default`、proxy 可用、trace 只有 `native`。
+- 脚本替换 E2E：同 manifest 再次 POST，id 不变，platforms 从 `["wy"]` 变为 `["kw","wy"]`。
 
 ### M4：QQ 补全
 
@@ -259,9 +264,11 @@ GET  /v1/search?q=&sources=&limit=&offset=
 GET  /v1/tracks/{reference}
 GET  /v1/tracks/{reference}/lyrics
 POST /v1/tracks/{reference}/lyrics   # 带 metadata，启用 LX lyric fallback
+POST /v1/tracks/{reference}/cover    # 带 metadata，返回 {url}，可触发 LX 封面 fallback
 GET  /v1/cover/{reference}
 POST /v1/playback/resolve
 GET  /v1/stream/{token}
+GET  /v1/sources/{id}/lx/search?platform=&q=&page=&limit=
 GET  /v1/sources/{id}/lx/scripts
 POST /v1/sources/{id}/lx/scripts
 PATCH /v1/sources/{id}/lx/scripts/{script_id}
@@ -345,8 +352,10 @@ DELETE /v1/sources/{id}/lx/scripts/{script_id}
 - [ ] `OnlineSource::status` 依赖 host 的 `platform_statuses`；host 不可用时返回 offline。
 - [ ] `laetibeat_remote` 使用全局注册表，config reload 后会残留旧 client。
 - [x] `laetibeat_lx` 已接入；每个 LX source 一个专用 worker 线程。
-- [x] LX 歌词 fallback；LX 封面 fallback 和 LX 内置平台搜索仍待做。
+- [x] LX 歌词 fallback、封面 fallback、内置平台搜索、搜索结果播放。
+- [ ] LX 搜索结果的 `/v1/tracks/{ref}` 详情仍为 501；播放所需 metadata 已在搜索结果中返回。
 - [x] LX 命令队列上限 32；多 worker 并发仍待做。
+- [ ] LX `wy` 平台搜索当前返回 0（上游反爬/接口限制）；`kw`/`kg`/`tx`/`mg` 可用。
 - [x] LX 脚本删除 API；同 manifest POST 可替换脚本体。
 - [x] fallback chain / 每步耗时写入 `PlaybackPlan.resolution_trace`。
 - [ ] Web 管理面板（M9）尚未开始；UI 参考 ytspot（MIT，需保留版权与许可文本）。
@@ -389,3 +398,4 @@ DELETE /v1/sources/{id}/lx/scripts/{script_id}
 - 2026-12-12：M3 LX fallback：`LxSource` 使用专用 worker 线程托管 QuickJS；脚本导入/启用/active/priority HTTP API；`netease -> wy`、`qq -> tx`；preview/错误自动 fallback；`origin=lx_fallback`、`scrobble_eligible=false`；fallback token 可刷新。补 worker、service、HTTP E2E 验证。
 - 2026-12-12：计划新增 M9 Web 管理面板（Navidrome-like），用于源配置、扫码登录、LX 脚本管理、状态/缓存/运维；第一阶段最小页面已列入 TODO。UI 可参考 `reference/ytspot`（MIT，Copyright (c) 2026 Chaitanya Shahare），复用代码时必须保留完整许可文本。
 - 2026-12-12：M3 打磨：`PlaybackPlan.resolution_trace`；LX 歌词 fallback + `POST /v1/tracks/{ref}/lyrics`；LX 脚本 DELETE；LX 命令队列上限 32。E2E 验证 trace、脚本删除；worker/service 测试覆盖歌词 fallback。
+- 2026-12-12：M3 收尾：LX 封面 fallback + `POST /v1/tracks/{ref}/cover`；LX 内置平台搜索 + `GET /v1/sources/{id}/lx/search`；LX 搜索结果可直接播放（`platform:track_id` + `resolve_with_metadata`）。验证 `kw`/`kg`/`tx`/`mg` 搜索，`wy` 当前返回 0。

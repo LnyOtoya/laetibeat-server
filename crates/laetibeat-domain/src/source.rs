@@ -63,6 +63,17 @@ pub trait MusicSource: Send + Sync {
         ))
     }
 
+    /// 原生封面缺失时，用 LX 同平台解析封面 URL。
+    async fn cover_url_fallback(
+        &self,
+        platform: &str,
+        native_id: &str,
+        metadata: &TrackMetadata,
+    ) -> Result<Option<String>, SourceError> {
+        let _ = (platform, native_id, metadata);
+        Ok(None)
+    }
+
     async fn resolve(
         &self,
         native_id: &str,
@@ -72,6 +83,17 @@ pub trait MusicSource: Send + Sync {
         Err(SourceError::not_implemented(
             "playback is not implemented for this source",
         ))
+    }
+
+    /// 带元数据解析播放。默认实现忽略 metadata，供 LX 等需要曲目信息的源覆盖。
+    async fn resolve_with_metadata(
+        &self,
+        native_id: &str,
+        quality: Option<&str>,
+        metadata: Option<&TrackMetadata>,
+    ) -> Result<ResolvedAudio, SourceError> {
+        let _ = metadata;
+        self.resolve(native_id, quality).await
     }
 
     /// 该音源可映射到的 LX platform（wy/tx/kw/kg/mg）。

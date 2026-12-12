@@ -9,8 +9,8 @@ use axum::response::Response;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use laetibeat_domain::{decode_pair, Delivery, LyricDocument, SourceInfo, TrackRef};
-use laetibeat_service::{LyricsService, StreamTarget};
-use laetibeat_sources::{LxScriptInfo, LxSource};
+use laetibeat_service::{CoverService, LyricsService, StreamTarget};
+use laetibeat_sources::{LxScriptInfo, LxSearchResponse, LxSource};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -27,6 +27,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/tracks/{reference}/lyrics",
             get(lyrics).post(lyrics_with_metadata),
         )
+        .route("/v1/tracks/{reference}/cover", post(cover_with_metadata))
         .route("/v1/cover/{reference}", get(cover))
         .route("/v1/playback/resolve", post(playback_resolve))
         .route("/v1/stream/{token}", get(stream))
@@ -38,6 +39,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/sources/{source_id}/lx/scripts/{script_id}",
             patch(lx_update_script).delete(lx_delete_script),
         )
+        .route("/v1/sources/{source_id}/lx/search", get(lx_search))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .with_state(state)
 }
@@ -141,6 +143,38 @@ async fn lx_delete_script(
 }
 
 #[derive(Debug, Deserialize)]
+struct LxSearchQuery {
+    platform: String,
+    q: String,
+    #[serde(default)]
+    page: Option<u32>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+async fn lx_search(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(source_id): Path<String>,
+    Query(query): Query<LxSearchQuery>,
+) -> Result<Json<LxSearchResponse>, ApiError> {
+    state.auth.check(&headers)?;
+    if query.q.trim().is_empty() {
+        return Err(ApiError::bad_request("q must not be empty"));
+    }
+    let lx = lx_source(&state, &source_id)?;
+    lx.search_platform(
+        &query.platform,
+        &query.q,
+        query.page.unwrap_or(1),
+        query.limit.unwrap_or(20),
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from_source)
+}
+
+#[derive(Debug, Deserialize)]
 struct SearchQuery {
     #[serde(default)]
     q: Option<String>,
@@ -230,6 +264,26 @@ async fn lyrics_with_metadata(
         .await
         .map(Json)
         .map_err(ApiError::from_source)
+}
+
+#[derive(Debug, Deserialize)]
+struct CoverRequest {
+    #[serde(default)]
+    metadata: Option<laetibeat_domain::TrackMetadata>,
+}
+
+async fn cover_with_metadata(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(reference): Path<String>,
+    Json(request): Json<CoverRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.auth.check(&headers)?;
+    let track_ref = parse_track_ref(&reference)?;
+    let url = CoverService::resolve_url(&state.registry, &track_ref, request.metadata.as_ref())
+        .await
+        .map_err(ApiError::from_source)?;
+    Ok(Json(json!({ "url": url })))
 }
 
 #[derive(Debug, Deserialize)]

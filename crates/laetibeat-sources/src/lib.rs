@@ -12,7 +12,7 @@ pub mod online;
 pub mod qq;
 pub mod subsonic;
 
-pub use lx::{LxScriptInfo, LxSource};
+pub use lx::{LxScriptInfo, LxSearchResponse, LxSource};
 pub use online::{NeteaseSource, OnlineSource};
 pub use qq::QqSource;
 pub use subsonic::SubsonicSource;

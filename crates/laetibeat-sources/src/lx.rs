@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use laetibeat_domain::{
     LyricDocument, MusicSource, PlaybackOrigin, ResolvedAudio, SearchResult, SourceCapabilities,
-    SourceError, SourceKind, SourceStatus, TrackMetadata, TrackSummary,
+    SourceError, SourceKind, SourceStatus, TrackMetadata, TrackRef, TrackSummary,
 };
 use laetibeat_lx::{LxMusicInfo, LxSourceEntry, LxSourceManager, LxSourceStatus};
 use serde::Serialize;
@@ -16,6 +16,16 @@ use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(25);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const COMMAND_QUEUE: usize = 32;
+
+/// LX 内置平台搜索响应。
+#[derive(Debug, Clone, Serialize)]
+pub struct LxSearchResponse {
+    pub tracks: Vec<TrackSummary>,
+    pub total: u64,
+    pub page: u32,
+    pub limit: u32,
+    pub has_more: bool,
+}
 
 /// 暴露给 HTTP 面板/API 的 LX 脚本信息。
 #[derive(Debug, Clone, Serialize)]
@@ -58,6 +68,11 @@ enum LxCommand {
         reply: oneshot::Sender<Result<bool, String>>,
     },
     Lyric {
+        platform: String,
+        info: LxMusicInfo,
+        reply: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
+    Pic {
         platform: String,
         info: LxMusicInfo,
         reply: oneshot::Sender<Result<serde_json::Value, String>>,
@@ -202,6 +217,183 @@ impl LxSource {
 
         lyric_document_from_value(value, platform, &self.id)
     }
+
+    pub async fn resolve_pic_fallback(
+        &self,
+        platform: &str,
+        native_id: &str,
+        metadata: &TrackMetadata,
+    ) -> Result<Option<String>, SourceError> {
+        let info = music_info(platform, native_id, metadata);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_command(LxCommand::Pic {
+            platform: platform.to_string(),
+            info,
+            reply: reply_tx,
+        })?;
+
+        let value = tokio::time::timeout(CONTROL_TIMEOUT, reply_rx)
+            .await
+            .map_err(|_| {
+                SourceError::unavailable("LX pic request timed out").with_source(self.id.clone())
+            })?
+            .map_err(|_| {
+                SourceError::internal("LX worker dropped pic reply").with_source(self.id.clone())
+            })?
+            .map_err(|error| SourceError::upstream(error).with_source(self.id.clone()))?;
+
+        Ok(pic_url_from_value(value))
+    }
+
+    async fn resolve_for_platform(
+        &self,
+        platform: &str,
+        native_id: &str,
+        metadata: &TrackMetadata,
+        quality: Option<&str>,
+        origin: PlaybackOrigin,
+    ) -> Result<ResolvedAudio, SourceError> {
+        let info = music_info(platform, native_id, metadata);
+        let mut last_error = String::new();
+
+        for quality in quality_ladder(quality) {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let command = LxCommand::Resolve {
+                platform: platform.to_string(),
+                info: info.clone(),
+                quality: quality.clone(),
+                reply: reply_tx,
+            };
+            self.send_command(command)?;
+
+            match tokio::time::timeout(RESOLVE_TIMEOUT, reply_rx).await {
+                Ok(Ok(Ok(url))) => {
+                    return Ok(ResolvedAudio {
+                        url: url.clone(),
+                        quality: Some(quality),
+                        container: container_from_url(&url),
+                        bitrate: None,
+                        is_preview: false,
+                        headers: BTreeMap::new(),
+                        direct_safe: true,
+                        enforce_https: false,
+                        expires_at_ms: None,
+                        seekable: true,
+                        origin,
+                        scrobble_eligible: false,
+                    });
+                }
+                Ok(Ok(Err(error))) => {
+                    last_error = error;
+                }
+                Ok(Err(_)) => {
+                    last_error = "LX worker dropped reply".to_string();
+                }
+                Err(_) => {
+                    last_error = format!("LX resolve timed out at quality {quality}");
+                }
+            }
+        }
+
+        Err(
+            SourceError::playback_unavailable(format!("LX fallback failed: {last_error}"))
+                .with_source(self.id.clone()),
+        )
+    }
+
+    pub async fn search_platform(
+        &self,
+        platform: &str,
+        query: &str,
+        page: u32,
+        limit: u32,
+    ) -> Result<LxSearchResponse, SourceError> {
+        if !laetibeat_lx::SUPPORTED_PLATFORMS.contains(&platform) {
+            return Err(SourceError::invalid_request(format!(
+                "unsupported LX platform: {platform}"
+            )));
+        }
+
+        let platform = platform.to_string();
+        let query = query.to_string();
+        let page = page.max(1);
+        let limit = limit.clamp(1, 50);
+        let result = tokio::task::spawn_blocking(move || {
+            laetibeat_lx::search::search(&platform, &query, page, limit)
+        })
+        .await
+        .map_err(|error| SourceError::internal(format!("LX search task failed: {error}")))?
+        .map_err(|error| SourceError::upstream(error.to_string()).with_source(self.id.clone()))?;
+
+        Ok(LxSearchResponse {
+            tracks: result
+                .tracks
+                .into_iter()
+                .map(|track| self.map_search_track(track))
+                .collect(),
+            total: result.total,
+            page: result.page,
+            limit: result.limit,
+            has_more: result.has_more,
+        })
+    }
+
+    fn map_search_track(&self, track: laetibeat_lx::LxSearchTrack) -> TrackSummary {
+        let native_id = format!("{}:{}", track.source, track.id);
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "lxPlatform".to_string(),
+            serde_json::Value::String(track.source.clone()),
+        );
+        for (key, value) in track.extra {
+            extra.insert(key, value);
+        }
+
+        TrackSummary {
+            reference: TrackRef::new(&self.id, &native_id),
+            source_id: self.id.clone(),
+            source_kind: SourceKind::Lx,
+            native_id,
+            title: track.name,
+            artist: track.singer.join("/"),
+            album: track.album,
+            album_id: if track.album_id.trim().is_empty() {
+                None
+            } else {
+                Some(track.album_id)
+            },
+            artist_id: None,
+            cover_url: track.img,
+            duration_ms: track.interval.max(0) as u64 * 1000,
+            bitrate: None,
+            is_vip: false,
+            extra: Some(serde_json::Value::Object(extra)),
+        }
+    }
+}
+
+fn split_lx_native_id(native_id: &str) -> Result<(&str, &str), SourceError> {
+    let (platform, id) = native_id
+        .split_once(':')
+        .ok_or_else(|| SourceError::invalid_request("LX native id must be platform:id"))?;
+    if platform.trim().is_empty() || id.trim().is_empty() {
+        return Err(SourceError::invalid_request(
+            "LX native id has an empty component",
+        ));
+    }
+    Ok((platform, id))
+}
+
+fn pic_url_from_value(value: serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(url) if !url.trim().is_empty() => Some(url),
+        serde_json::Value::Object(object) => ["url", "pic", "img"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(|value| value.as_str()))
+            .filter(|url| !url.trim().is_empty())
+            .map(str::to_string),
+        _ => None,
+    }
 }
 
 fn lyric_document_from_value(
@@ -316,6 +508,16 @@ fn lx_worker(
             } => {
                 let result = manager
                     .resolve_lyric(&platform, &info)
+                    .map_err(|error| error.to_string());
+                let _ = reply.send(result);
+            }
+            LxCommand::Pic {
+                platform,
+                info,
+                reply,
+            } => {
+                let result = manager
+                    .resolve_pic(&platform, &info)
                     .map_err(|error| error.to_string());
                 let _ = reply.send(result);
             }
@@ -504,52 +706,52 @@ impl MusicSource for LxSource {
         metadata: &TrackMetadata,
         quality: Option<&str>,
     ) -> Result<ResolvedAudio, SourceError> {
-        let info = music_info(platform, native_id, metadata);
-        let mut last_error = String::new();
-
-        for quality in quality_ladder(quality) {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            let command = LxCommand::Resolve {
-                platform: platform.to_string(),
-                info: info.clone(),
-                quality: quality.clone(),
-                reply: reply_tx,
-            };
-            self.send_command(command)?;
-
-            match tokio::time::timeout(RESOLVE_TIMEOUT, reply_rx).await {
-                Ok(Ok(Ok(url))) => {
-                    return Ok(ResolvedAudio {
-                        url: url.clone(),
-                        quality: Some(quality),
-                        container: container_from_url(&url),
-                        bitrate: None,
-                        is_preview: false,
-                        headers: BTreeMap::new(),
-                        direct_safe: true,
-                        enforce_https: false,
-                        expires_at_ms: None,
-                        seekable: true,
-                        origin: PlaybackOrigin::LxFallback,
-                        scrobble_eligible: false,
-                    });
-                }
-                Ok(Ok(Err(error))) => {
-                    last_error = error;
-                }
-                Ok(Err(_)) => {
-                    last_error = "LX worker dropped reply".to_string();
-                }
-                Err(_) => {
-                    last_error = format!("LX resolve timed out at quality {quality}");
-                }
-            }
-        }
-
-        Err(
-            SourceError::playback_unavailable(format!("LX fallback failed: {last_error}"))
-                .with_source(self.id.clone()),
+        self.resolve_for_platform(
+            platform,
+            native_id,
+            metadata,
+            quality,
+            PlaybackOrigin::LxFallback,
         )
+        .await
+    }
+
+    async fn resolve(
+        &self,
+        native_id: &str,
+        quality: Option<&str>,
+    ) -> Result<ResolvedAudio, SourceError> {
+        let (platform, id) = split_lx_native_id(native_id)?;
+        self.resolve_for_platform(
+            platform,
+            id,
+            &TrackMetadata::default(),
+            quality,
+            PlaybackOrigin::Native,
+        )
+        .await
+    }
+
+    async fn resolve_with_metadata(
+        &self,
+        native_id: &str,
+        quality: Option<&str>,
+        metadata: Option<&TrackMetadata>,
+    ) -> Result<ResolvedAudio, SourceError> {
+        let (platform, id) = split_lx_native_id(native_id)?;
+        let metadata = metadata.cloned().unwrap_or_default();
+        self.resolve_for_platform(platform, id, &metadata, quality, PlaybackOrigin::Native)
+            .await
+    }
+
+    async fn cover_url_fallback(
+        &self,
+        platform: &str,
+        native_id: &str,
+        metadata: &TrackMetadata,
+    ) -> Result<Option<String>, SourceError> {
+        self.resolve_pic_fallback(platform, native_id, metadata)
+            .await
     }
 
     async fn lyrics(&self, _native_id: &str) -> Result<LyricDocument, SourceError> {
@@ -593,11 +795,12 @@ on(EVENT_NAMES.request, ({ source, action }) => {
   if (source !== 'wy') return Promise.reject(new Error('unexpected source'));
   if (action === 'musicUrl') return Promise.resolve('https://example.com/lx-test.mp3');
   if (action === 'lyric') return Promise.resolve({ lyric: '[00:00]hello', tlyric: '[00:00]你好' });
+  if (action === 'pic') return Promise.resolve('https://example.com/lx-test.jpg');
   return Promise.reject(new Error('unsupported'));
 });
 send(EVENT_NAMES.inited, {
   sources: {
-    wy: { type: 'music', actions: ['musicUrl', 'lyric'], qualitys: ['320k', '128k'] }
+    wy: { type: 'music', actions: ['musicUrl', 'lyric', 'pic'], qualitys: ['320k', '128k'] }
   }
 });
 "#;
@@ -648,6 +851,21 @@ send(EVENT_NAMES.inited, {
             .unwrap();
         assert_eq!(lyrics.plain.as_deref(), Some("[00:00]hello"));
         assert_eq!(lyrics.translation.as_deref(), Some("[00:00]你好"));
+
+        let pic = source
+            .resolve_pic_fallback("wy", "123", &metadata)
+            .await
+            .unwrap();
+        assert_eq!(pic.as_deref(), Some("https://example.com/lx-test.jpg"));
+
+        let native_audio = source
+            .resolve_with_metadata("wy:123", Some("320k"), Some(&metadata))
+            .await
+            .unwrap();
+        assert_eq!(native_audio.url, "https://example.com/lx-test.mp3");
+        assert_eq!(native_audio.origin, PlaybackOrigin::Native);
+        assert_eq!(split_lx_native_id("wy:123").unwrap(), ("wy", "123"));
+        assert!(split_lx_native_id("missing-separator").is_err());
 
         let scripts = source.list_scripts().await.unwrap();
         assert_eq!(scripts.len(), 1);

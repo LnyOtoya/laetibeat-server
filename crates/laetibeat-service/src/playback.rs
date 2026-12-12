@@ -24,6 +24,7 @@ pub struct StreamTarget {
     pub native_id: String,
     pub quality: Option<String>,
     pub fallback: Option<FallbackTarget>,
+    pub metadata: Option<TrackMetadata>,
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +281,7 @@ impl PlaybackService {
             native_id: track_ref.native_id.clone(),
             quality: requested_quality.map(str::to_string),
             fallback: active_fallback,
+            metadata: metadata.cloned(),
         });
         let proxy = ProxyPlayback {
             url: format!("/v1/stream/{token}"),
@@ -368,7 +370,11 @@ impl PlaybackService {
                 .await?
         } else {
             source
-                .resolve(&target.native_id, target.quality.as_deref())
+                .resolve_with_metadata(
+                    &target.native_id,
+                    target.quality.as_deref(),
+                    target.metadata.as_ref(),
+                )
                 .await?
         };
 
@@ -392,6 +398,7 @@ impl PlaybackService {
             native_id: target.native_id.clone(),
             quality: target.quality.clone(),
             fallback: target.fallback.clone(),
+            metadata: target.metadata.clone(),
         };
         self.tokens.replace(token, refreshed.clone());
         Ok(refreshed)
