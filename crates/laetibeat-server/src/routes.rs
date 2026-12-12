@@ -1,17 +1,19 @@
-use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::header::{
     ACCEPT, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
     IF_RANGE, LAST_MODIFIED, RANGE,
 };
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use laetibeat_domain::{decode_pair, Delivery, SourceInfo, TrackRef};
 use laetibeat_service::StreamTarget;
+use laetibeat_sources::{LxScriptInfo, LxSource};
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
 
 use crate::{error::ApiError, state::AppState};
 
@@ -25,6 +27,15 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/cover/{reference}", get(cover))
         .route("/v1/playback/resolve", post(playback_resolve))
         .route("/v1/stream/{token}", get(stream))
+        .route(
+            "/v1/sources/{source_id}/lx/scripts",
+            get(lx_list_scripts).post(lx_import_script),
+        )
+        .route(
+            "/v1/sources/{source_id}/lx/scripts/{script_id}",
+            patch(lx_update_script),
+        )
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -44,6 +55,72 @@ async fn sources(
 ) -> Result<Json<Vec<SourceInfo>>, ApiError> {
     state.auth.check(&headers)?;
     Ok(Json(state.registry.infos().await))
+}
+
+#[derive(Debug, Deserialize)]
+struct LxUpdateRequest {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    active: Option<bool>,
+    #[serde(default)]
+    priority: Option<i32>,
+}
+
+fn lx_source(state: &AppState, source_id: &str) -> Result<Arc<LxSource>, ApiError> {
+    state
+        .lx_sources
+        .get(source_id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found(format!("LX source not configured: {source_id}")))
+}
+
+async fn lx_list_scripts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(source_id): Path<String>,
+) -> Result<Json<Vec<LxScriptInfo>>, ApiError> {
+    state.auth.check(&headers)?;
+    let lx = lx_source(&state, &source_id)?;
+    lx.list_scripts()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_source)
+}
+
+async fn lx_import_script(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(source_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<LxScriptInfo>, ApiError> {
+    state.auth.check(&headers)?;
+    let lx = lx_source(&state, &source_id)?;
+    let script = String::from_utf8(body.to_vec())
+        .map_err(|_| ApiError::bad_request("LX script must be UTF-8"))?;
+    lx.import_script(script)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_source)
+}
+
+async fn lx_update_script(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((source_id, script_id)): Path<(String, String)>,
+    Json(request): Json<LxUpdateRequest>,
+) -> Result<Json<LxScriptInfo>, ApiError> {
+    state.auth.check(&headers)?;
+    let lx = lx_source(&state, &source_id)?;
+    lx.update_script(
+        &script_id,
+        request.enabled,
+        request.active,
+        request.priority,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from_source)
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,6 +261,9 @@ struct ResolveRequest {
     track_ref: String,
     #[serde(default)]
     quality: Option<String>,
+    /// LX fallback 需要客户端回传搜索结果里的标题/歌手/时长/extra。
+    #[serde(default)]
+    metadata: Option<laetibeat_domain::TrackMetadata>,
     #[serde(default)]
     delivery: Delivery,
 }
@@ -202,6 +282,7 @@ async fn playback_resolve(
             &state.registry,
             &track_ref,
             request.quality.as_deref(),
+            request.metadata.as_ref(),
             request.delivery,
         )
         .await
@@ -394,6 +475,7 @@ mod tests {
                 &registry,
                 &TrackRef::new("fake", "1"),
                 None,
+                None,
                 Delivery::Proxy,
             )
             .await
@@ -417,6 +499,7 @@ mod tests {
             config: Arc::new(config),
             http: reqwest::Client::new(),
             hosts: HostManager::new(),
+            lx_sources: Arc::new(std::collections::HashMap::new()),
         };
         let app = router(state);
 

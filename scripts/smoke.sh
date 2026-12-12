@@ -19,16 +19,20 @@ SEARCH_JSON="$(curl -fsS "${auth[@]}" --get \
   "${BASE}/v1/search")"
 echo "${SEARCH_JSON}" | jq .
 
-REF="$(echo "${SEARCH_JSON}" | jq -r '.groups[] | .tracks[0].reference // empty' | head -n 1)"
+TRACK_JSON="$(echo "${SEARCH_JSON}" | jq -c '[.groups[] | .tracks[]][0] // empty')"
+REF="$(echo "${TRACK_JSON}" | jq -r '.reference // empty')"
 if [[ -z "${REF}" ]]; then
   echo "no playable track found; stop after search" >&2
   exit 0
 fi
+METADATA="$(echo "${TRACK_JSON}" | jq -c '{title, artist, album, album_id, duration_ms, cover_url, extra}')"
 
 echo "== resolve =="
+RESOLVE_BODY="$(jq -n --arg ref "${REF}" --argjson metadata "${METADATA}" \
+  '{track_ref: $ref, delivery: "auto", metadata: $metadata}')"
 PLAN_JSON="$(curl -fsS "${auth[@]}" -X POST \
   -H 'content-type: application/json' \
-  -d "{\"track_ref\":\"${REF}\",\"delivery\":\"auto\"}" \
+  -d "${RESOLVE_BODY}" \
   "${BASE}/v1/playback/resolve")"
 echo "${PLAN_JSON}" | jq .
 

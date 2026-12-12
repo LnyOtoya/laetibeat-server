@@ -83,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
 
     let built = config.build_sources(&http).await?;
     let hosts = built.hosts.clone();
+    let lx_sources = Arc::new(built.lx_sources);
     tracing::info!(
         profile = %config.server.profile,
         data_dir = %config.server.data_dir,
@@ -104,6 +105,7 @@ async fn main() -> anyhow::Result<()> {
         config: Arc::new(config.clone()),
         http,
         hosts: hosts.clone(),
+        lx_sources,
     };
     let app = routes::router(state);
 

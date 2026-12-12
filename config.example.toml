@@ -34,6 +34,8 @@ name = "网易云音乐"
 # managed：server 拉起 host，推荐用于 Embedded
 binary = "../laetibeat/target/debug/laetibeat_netease_host"
 data_dir = "./data/netease"
+# 原生失败/试听时尝试 LX 同平台 fallback
+lx_fallback = true
 # external：连接已经启动的 host（与 managed 二选一）
 # base_url = "http://127.0.0.1:18081"
 # token_env = "NETEASE_HOST_TOKEN"
@@ -45,12 +47,14 @@ kind = "qq"
 name = "QQ 音乐"
 # binary = "../laetibeat/target/debug/laetibeat_qq_host"
 # data_dir = "./data/qq"
+# lx_fallback = true
 # 或者 external：
 # base_url = "http://127.0.0.1:18082"
 # token_env = "QQ_HOST_TOKEN"
 
-# 洛雪音源占位（运行时接入在后续里程碑）
+# 洛雪音源。脚本通过 /v1/sources/{id}/lx/scripts 导入。
 [[sources]]
 id = "lx-default"
 kind = "lx"
 name = "洛雪音源"
+data_dir = "./data/lx"

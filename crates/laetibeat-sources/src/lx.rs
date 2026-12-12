@@ -1,27 +1,323 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
+
 use async_trait::async_trait;
 use laetibeat_domain::{
-    MusicSource, SearchResult, SourceCapabilities, SourceError, SourceKind, SourceStatus,
+    LyricDocument, MusicSource, PlaybackOrigin, ResolvedAudio, SearchResult, SourceCapabilities,
+    SourceError, SourceKind, SourceStatus, TrackMetadata, TrackSummary,
 };
+use laetibeat_lx::{LxMusicInfo, LxSourceEntry, LxSourceManager, LxSourceStatus};
+use serde::Serialize;
+use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
-/// 洛雪音源宿主占位。
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(25);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 暴露给 HTTP 面板/API 的 LX 脚本信息。
+#[derive(Debug, Clone, Serialize)]
+pub struct LxScriptInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub description: String,
+    pub enabled: bool,
+    pub active: bool,
+    pub priority: i32,
+    pub status: String,
+    pub platforms: Vec<String>,
+}
+
+enum LxCommand {
+    Resolve {
+        platform: String,
+        info: LxMusicInfo,
+        quality: String,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    List {
+        reply: oneshot::Sender<Result<Vec<LxScriptInfo>, String>>,
+    },
+    Import {
+        script: String,
+        reply: oneshot::Sender<Result<LxScriptInfo, String>>,
+    },
+    Update {
+        id: String,
+        enabled: Option<bool>,
+        active: Option<bool>,
+        priority: Option<i32>,
+        reply: oneshot::Sender<Result<LxScriptInfo, String>>,
+    },
+}
+
+/// 洛雪音源宿主。
 ///
-/// TODO:
-/// - 把 `laetibeat_lx` 的 QuickJS 运行时放进专用阻塞线程池；
-/// - 实现脚本导入/启用/优先级；
-/// - 实现 `search` 与 `resolve`；
-/// - 在 `PlaybackService` 中接入“原生失败 -> LX 同平台 fallback”策略。
+/// QuickJS runtime 不是 `Send`，所以 `LxSourceManager` 被固定在专用线程里；
+/// 对外只暴露一个命令 channel。这样不会阻塞 tokio worker，也不会把
+/// `!Send` 的 QuickJS 对象带进 async trait。
 #[derive(Clone)]
 pub struct LxSource {
     id: String,
     name: String,
+    tx: tokio_mpsc::UnboundedSender<LxCommand>,
 }
 
 impl LxSource {
-    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            name: name.into(),
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        root: impl Into<PathBuf>,
+    ) -> Result<Self, SourceError> {
+        let id = id.into();
+        let name = name.into();
+        let root = root.into();
+
+        let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
+        let (tx, rx) = tokio_mpsc::unbounded_channel();
+        let thread_name = format!("laetibeat-lx-{id}");
+
+        std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || lx_worker(root, rx, init_tx))
+            .map_err(|error| {
+                SourceError::internal(format!("cannot spawn LX worker: {error}"))
+                    .with_source(id.clone())
+            })?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self { id, name, tx }),
+            Ok(Err(error)) => Err(SourceError::unavailable(format!(
+                "cannot open LX source store: {error}"
+            ))
+            .with_source(id)),
+            Err(_) => {
+                Err(SourceError::internal("LX worker exited during initialization").with_source(id))
+            }
         }
+    }
+
+    async fn request_control<T: Send>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T, String>>) -> LxCommand,
+    ) -> Result<T, SourceError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx.send(build(reply_tx)).map_err(|_| {
+            SourceError::unavailable("LX worker has stopped").with_source(self.id.clone())
+        })?;
+
+        let result = tokio::time::timeout(CONTROL_TIMEOUT, reply_rx)
+            .await
+            .map_err(|_| {
+                SourceError::unavailable("LX control request timed out")
+                    .with_source(self.id.clone())
+            })?
+            .map_err(|_| {
+                SourceError::internal("LX worker dropped reply").with_source(self.id.clone())
+            })?;
+
+        result.map_err(|error| SourceError::upstream(error).with_source(self.id.clone()))
+    }
+
+    pub async fn list_scripts(&self) -> Result<Vec<LxScriptInfo>, SourceError> {
+        self.request_control(|reply| LxCommand::List { reply })
+            .await
+    }
+
+    pub async fn import_script(&self, script: String) -> Result<LxScriptInfo, SourceError> {
+        self.request_control(|reply| LxCommand::Import { script, reply })
+            .await
+    }
+
+    pub async fn update_script(
+        &self,
+        id: &str,
+        enabled: Option<bool>,
+        active: Option<bool>,
+        priority: Option<i32>,
+    ) -> Result<LxScriptInfo, SourceError> {
+        self.request_control(|reply| LxCommand::Update {
+            id: id.to_string(),
+            enabled,
+            active,
+            priority,
+            reply,
+        })
+        .await
+    }
+}
+
+fn lx_worker(
+    root: PathBuf,
+    mut rx: tokio_mpsc::UnboundedReceiver<LxCommand>,
+    init_tx: mpsc::Sender<Result<(), String>>,
+) {
+    let mut manager = match LxSourceManager::open(&root) {
+        Ok(manager) => {
+            let _ = init_tx.send(Ok(()));
+            manager
+        }
+        Err(error) => {
+            let _ = init_tx.send(Err(error.to_string()));
+            return;
+        }
+    };
+
+    while let Some(command) = rx.blocking_recv() {
+        match command {
+            LxCommand::Resolve {
+                platform,
+                info,
+                quality,
+                reply,
+            } => {
+                let result = manager
+                    .resolve_music_url(&platform, &info, &quality)
+                    .map_err(|error| error.to_string());
+                let _ = reply.send(result);
+            }
+            LxCommand::List { reply } => {
+                let scripts = manager.list().iter().map(script_info).collect();
+                let _ = reply.send(Ok(scripts));
+            }
+            LxCommand::Import { script, reply } => {
+                let result = import_script(&mut manager, &script);
+                let _ = reply.send(result);
+            }
+            LxCommand::Update {
+                id,
+                enabled,
+                active,
+                priority,
+                reply,
+            } => {
+                let result = update_script(&mut manager, &id, enabled, active, priority);
+                let _ = reply.send(result);
+            }
+        }
+    }
+}
+
+fn import_script(manager: &mut LxSourceManager, script: &str) -> Result<LxScriptInfo, String> {
+    let record = manager
+        .import_script(script)
+        .map_err(|error| error.to_string())?;
+    manager
+        .get(&record.id)
+        .map(|entry| script_info(&entry))
+        .ok_or_else(|| "imported LX script not found".to_string())
+}
+
+fn update_script(
+    manager: &mut LxSourceManager,
+    id: &str,
+    enabled: Option<bool>,
+    active: Option<bool>,
+    priority: Option<i32>,
+) -> Result<LxScriptInfo, String> {
+    if let Some(enabled) = enabled {
+        manager
+            .set_enabled(id, enabled)
+            .map_err(|error| error.to_string())?;
+    }
+    if let Some(active) = active {
+        manager
+            .set_active(id, active)
+            .map_err(|error| error.to_string())?;
+    }
+    if let Some(priority) = priority {
+        manager
+            .set_priority(id, priority)
+            .map_err(|error| error.to_string())?;
+    }
+
+    manager
+        .get(id)
+        .map(|entry| script_info(&entry))
+        .ok_or_else(|| "LX script not found".to_string())
+}
+
+fn script_info(entry: &LxSourceEntry) -> LxScriptInfo {
+    let record = &entry.record;
+    let status = match &entry.status {
+        LxSourceStatus::Uninitialized => "uninitialized".to_string(),
+        LxSourceStatus::Initializing => "initializing".to_string(),
+        LxSourceStatus::Ready => "ready".to_string(),
+        LxSourceStatus::Failed(error) => format!("failed: {error}"),
+    };
+    let platforms = entry
+        .declaration
+        .as_ref()
+        .map(|declaration| declaration.sources.keys().cloned().collect())
+        .unwrap_or_default();
+
+    LxScriptInfo {
+        id: record.id.clone(),
+        name: record.manifest.name.clone(),
+        version: record.manifest.version.clone(),
+        author: record.manifest.author.clone(),
+        description: record.manifest.description.clone(),
+        enabled: record.enabled,
+        active: record.active,
+        priority: record.priority,
+        status,
+        platforms,
+    }
+}
+
+fn music_info(platform: &str, native_id: &str, metadata: &TrackMetadata) -> LxMusicInfo {
+    let extra = metadata
+        .extra
+        .as_ref()
+        .and_then(|value| value.as_object())
+        .map(|object| {
+            object
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    LxMusicInfo {
+        source: platform.to_string(),
+        id: native_id.to_string(),
+        name: metadata.title.clone(),
+        singer: metadata.artist.clone(),
+        album: metadata.album.clone(),
+        album_id: metadata.album_id.clone().unwrap_or_default(),
+        interval: (metadata.duration_ms / 1000) as i64,
+        img: metadata.cover_url.clone(),
+        extra,
+    }
+}
+
+fn quality_ladder(quality: Option<&str>) -> Vec<String> {
+    let mut qualities = Vec::new();
+    if let Some(value) = quality {
+        let value = value.trim();
+        if !value.is_empty() && value != "auto" {
+            qualities.push(value.to_string());
+        }
+    }
+    for fallback in ["320k", "128k"] {
+        if !qualities.iter().any(|value| value == fallback) {
+            qualities.push(fallback.to_string());
+        }
+    }
+    qualities
+}
+
+fn container_from_url(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let extension = path.rsplit('.').next()?;
+    if (2..=5).contains(&extension.len())
+        && extension.chars().all(|value| value.is_ascii_alphanumeric())
+    {
+        Some(extension.to_ascii_lowercase())
+    } else {
+        None
     }
 }
 
@@ -40,11 +336,31 @@ impl MusicSource for LxSource {
     }
 
     fn capabilities(&self) -> SourceCapabilities {
-        SourceCapabilities::default()
+        SourceCapabilities {
+            search: false,
+            stream: true,
+            lyrics: false,
+            playlists: false,
+            favorites: false,
+            recommendations: false,
+            scrobble: false,
+            login_qr: false,
+            browsable_library: false,
+            direct_playback: true,
+        }
     }
 
     async fn status(&self) -> SourceStatus {
-        SourceStatus::offline("LX adapter placeholder; runtime integration pending")
+        if self.tx.is_closed() {
+            SourceStatus::offline("LX worker has stopped")
+        } else {
+            SourceStatus {
+                configured: true,
+                authenticated: None,
+                online: Some(true),
+                message: Some("LX worker ready".to_string()),
+            }
+        }
     }
 
     async fn search(
@@ -56,5 +372,147 @@ impl MusicSource for LxSource {
         Err(SourceError::not_implemented(
             "LX search is not implemented yet",
         ))
+    }
+
+    async fn resolve_fallback(
+        &self,
+        platform: &str,
+        native_id: &str,
+        metadata: &TrackMetadata,
+        quality: Option<&str>,
+    ) -> Result<ResolvedAudio, SourceError> {
+        let info = music_info(platform, native_id, metadata);
+        let mut last_error = String::new();
+
+        for quality in quality_ladder(quality) {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let command = LxCommand::Resolve {
+                platform: platform.to_string(),
+                info: info.clone(),
+                quality: quality.clone(),
+                reply: reply_tx,
+            };
+            self.tx.send(command).map_err(|_| {
+                SourceError::unavailable("LX worker has stopped").with_source(self.id.clone())
+            })?;
+
+            match tokio::time::timeout(RESOLVE_TIMEOUT, reply_rx).await {
+                Ok(Ok(Ok(url))) => {
+                    return Ok(ResolvedAudio {
+                        url: url.clone(),
+                        quality: Some(quality),
+                        container: container_from_url(&url),
+                        bitrate: None,
+                        is_preview: false,
+                        headers: BTreeMap::new(),
+                        direct_safe: true,
+                        enforce_https: false,
+                        expires_at_ms: None,
+                        seekable: true,
+                        origin: PlaybackOrigin::LxFallback,
+                        scrobble_eligible: false,
+                    });
+                }
+                Ok(Ok(Err(error))) => {
+                    last_error = error;
+                }
+                Ok(Err(_)) => {
+                    last_error = "LX worker dropped reply".to_string();
+                }
+                Err(_) => {
+                    last_error = format!("LX resolve timed out at quality {quality}");
+                }
+            }
+        }
+
+        Err(
+            SourceError::playback_unavailable(format!("LX fallback failed: {last_error}"))
+                .with_source(self.id.clone()),
+        )
+    }
+
+    async fn lyrics(&self, _native_id: &str) -> Result<LyricDocument, SourceError> {
+        Err(SourceError::not_implemented(
+            "LX lyric fallback is not implemented yet",
+        ))
+    }
+
+    async fn track(&self, _native_id: &str) -> Result<TrackSummary, SourceError> {
+        Err(SourceError::not_implemented(
+            "LX track detail is not implemented",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laetibeat_lx::LxSourceStore;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const SCRIPT: &str = r#"/**
+ * @name Server LX Test
+ * @description Test source for LC fallback worker
+ * @version 1.0.0
+ * @author laetibeat
+ */
+const { EVENT_NAMES, on, send } = globalThis.lx;
+on(EVENT_NAMES.request, ({ source, action }) => {
+  if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'));
+  if (source !== 'wy') return Promise.reject(new Error('unexpected source'));
+  return Promise.resolve('https://example.com/lx-test.mp3');
+});
+send(EVENT_NAMES.inited, {
+  sources: {
+    wy: { type: 'music', actions: ['musicUrl'], qualitys: ['320k', '128k'] }
+  }
+});
+"#;
+
+    fn temp_root() -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "laetibeat_server_lx_{}_{}",
+            std::process::id(),
+            nonce
+        ))
+    }
+
+    #[tokio::test]
+    async fn resolves_with_lx_script() {
+        let root = temp_root();
+        let mut store = LxSourceStore::open(&root).unwrap();
+        let record = store.import_script(SCRIPT).unwrap();
+        store.set_enabled(&record.id, true).unwrap();
+        store.set_active(&record.id, true).unwrap();
+        drop(store);
+
+        let source = LxSource::new("lx-test", "LX Test", &root).unwrap();
+        let metadata = TrackMetadata {
+            title: "Song".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+
+        let audio = source
+            .resolve_fallback("wy", "123", &metadata, Some("320k"))
+            .await
+            .unwrap();
+        assert_eq!(audio.url, "https://example.com/lx-test.mp3");
+        assert_eq!(audio.origin, PlaybackOrigin::LxFallback);
+        assert!(!audio.is_preview);
+        assert!(!audio.scrobble_eligible);
+        assert_eq!(audio.container.as_deref(), Some("mp3"));
+
+        let scripts = source.list_scripts().await.unwrap();
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].platforms.contains(&"wy".to_string()));
+        assert_eq!(scripts[0].status, "ready");
     }
 }

@@ -23,6 +23,7 @@ pub struct OnlineSource {
     base_url: String,
     token: Option<String>,
     platform: &'static str,
+    lx_fallback: bool,
 }
 
 /// 语义别名，方便配置层阅读。
@@ -35,6 +36,7 @@ impl OnlineSource {
         kind: SourceKind,
         base_url: impl Into<String>,
         token: Option<String>,
+        lx_fallback: bool,
     ) -> Self {
         let platform = match kind {
             SourceKind::Netease => "netease",
@@ -48,6 +50,7 @@ impl OnlineSource {
             base_url: base_url.into(),
             token,
             platform,
+            lx_fallback,
         }
     }
 
@@ -245,6 +248,18 @@ impl MusicSource for OnlineSource {
 
     fn kind(&self) -> SourceKind {
         self.kind
+    }
+
+    fn lx_platform(&self) -> Option<&'static str> {
+        match self.kind {
+            SourceKind::Netease => Some("wy"),
+            SourceKind::Qq => Some("tx"),
+            _ => None,
+        }
+    }
+
+    fn lx_fallback_enabled(&self) -> bool {
+        self.lx_fallback
     }
 
     fn capabilities(&self) -> SourceCapabilities {

@@ -1,7 +1,7 @@
 # Laetibeat Server TODO
 
 > 创建：2026-12-12
-> 状态：M1（Subsonic 垂直切片）已通过真实 Navidrome 0.64.2 验证；准备进入 M2。
+> 状态：M1/M2 已完成；M3 洛雪 fallback 已接入（worker + 脚本 API + HTTP E2E 验证）。下一步 M3 打磨或 Web 管理面板。
 > 上游项目：`../laetibeat`（Flutter + Rust 客户端，保持不动）
 
 ## 1. 项目定位
@@ -135,13 +135,27 @@ M2 验证记录（2026-12-12）：
 
 ### M3：洛雪 fallback
 
-- [ ] `LxSource` 接入 `laetibeat_lx` 的 QuickJS runtime。
-- [ ] 专用阻塞线程池，避免阻塞 tokio worker。
-- [ ] 脚本导入 / 启用 / 优先级 / 失败隔离。
-- [ ] fallback 策略：`netease -> lx.wy`，`qq -> lx.tx`。
-- [ ] `PlaybackPlan.origin = lx_fallback`，`scrobble_eligible = false`。
-- [ ] 认证错误不触发 fallback。
-- [ ] 记录 fallback chain 和每一步耗时。
+- [x] `LxSource` 接入 `laetibeat_lx` 的 QuickJS runtime。
+- [x] 专用阻塞线程（每个 LX source 一个 worker，避免阻塞 tokio worker）。
+- [x] 脚本导入 / 启用 / 优先级 / 失败隔离。
+- [x] 脚本管理 HTTP API：`GET/POST /v1/sources/{id}/lx/scripts`、`PATCH .../{script_id}`。
+- [x] fallback 策略：`netease -> lx.wy`，`qq -> lx.tx`。
+- [x] `PlaybackPlan.origin = lx_fallback`，`scrobble_eligible = false`。
+- [x] 认证错误不触发 fallback。
+- [x] fallback token 刷新：`StreamTarget.fallback` 记录 platform + metadata。
+- [ ] 记录 fallback chain 和每一步耗时到 `PlaybackPlan`（当前只有 origin，耗时在 LX manager 日志）。
+- [ ] LX 歌词 / 封面 fallback。
+- [ ] LX 内置平台搜索。
+- [ ] 多 worker / 并发队列（当前每个 source 串行处理命令）。
+
+M3 验证记录（2026-12-12）：
+
+- `LxSource` worker 测试：临时 LX 脚本导入 → 启用 → `resolve_fallback` 成功，返回 `origin=lx_fallback`、`scrobble_eligible=false`。
+- HTTP 脚本管理：空列表 → POST 导入 → PATCH enabled/active/priority → status 从 `uninitialized` 变为 `ready`，platforms=`["wy"]`。
+- 网易云 VIP 曲目（未登录，原生返回 preview）→ 带 metadata 调 `/v1/playback/resolve` → 自动 LX fallback；返回 `origin=lx_fallback`、`is_preview=false`、`scrobble_eligible=false`。
+- `delivery=proxy` 时 fallback plan 只返回 proxy，`direct=null`。
+- 认证错误测试：`source_auth_required` 不触发 LX fallback。
+- fallback token refresh 测试：刷新时重新调用 LX fallback，token 不变。
 
 ### M4：QQ 补全
 
@@ -194,6 +208,30 @@ M2 验证记录（2026-12-12）：
 - [ ] 统一错误码到本地化文案的映射。
 - [ ] 播放事件 `/v1/events/play` + scrobble outbox。
 
+### M9：Web 管理面板（Navidrome-like）
+
+目标：不装客户端也能完成配置、登录、脚本管理和基础运维。
+
+- [ ] 认证：管理员登录（密码/API token）、会话、CSRF、限流。
+- [ ] 首次启动 / Setup wizard：设置管理员、服务地址、数据目录。
+- [ ] 源管理：添加/编辑/删除 Navidrome、网易云、QQ、LX。
+- [ ] 登录：网易云/QQ 扫码，展示二维码并轮询状态。
+- [ ] LX：脚本列表、导入、启用/禁用、active、优先级、状态。
+- [ ] 状态：source health、managed host、LX worker、缓存用量、最近错误。
+- [ ] 媒体：按 source 浏览/搜索、歌单、收藏、最近播放、统计（按 capability 显示）。
+- [ ] 运维：缓存清理、重启 host、备份/恢复、版本信息。
+- [ ] 安全：不展示 Cookie 明文；敏感字段脱敏；操作审计；默认只监听 loopback。
+- [ ] 技术：优先复用 `/v1` API；静态资源嵌入二进制或独立目录；移动浏览器可用。
+- [ ] 可选：用 OpenAPI 生成前端 SDK，与 Flutter/Kotlin 客户端共用契约。
+
+第一阶段（最小可用）：
+
+- [ ] 登录页
+- [ ] 源列表 + 健康状态
+- [ ] Navidrome / 在线源配置
+- [ ] LX 脚本导入 / 启用
+- [ ] 缓存清理 / 重启 host
+
 ## 5. API 约定（当前）
 
 ### 端点
@@ -204,9 +242,33 @@ GET  /v1/sources
 GET  /v1/search?q=&sources=&limit=&offset=
 GET  /v1/tracks/{reference}
 GET  /v1/tracks/{reference}/lyrics
+GET  /v1/cover/{reference}
 POST /v1/playback/resolve
 GET  /v1/stream/{token}
+GET  /v1/sources/{id}/lx/scripts
+POST /v1/sources/{id}/lx/scripts
+PATCH /v1/sources/{id}/lx/scripts/{script_id}
 ```
+
+`/v1/playback/resolve` body：
+
+```json
+{
+  "track_ref": "...",
+  "quality": "320k",
+  "delivery": "auto",
+  "metadata": {
+    "title": "...",
+    "artist": "...",
+    "album": "...",
+    "duration_ms": 238000,
+    "extra": {}
+  }
+}
+```
+
+`metadata` 用于 LX fallback 构造 `LxMusicInfo`。fallback 成功时返回
+`origin=lx_fallback`、`is_preview=false`、`scrobble_eligible=false`。
 
 ### TrackRef
 
@@ -255,7 +317,12 @@ GET  /v1/stream/{token}
 - [ ] Online 搜索一次发三个请求（song/album/playlist），后续可并行或合并 host 端点。
 - [ ] `OnlineSource::status` 依赖 host 的 `platform_statuses`；host 不可用时返回 offline。
 - [ ] `laetibeat_remote` 使用全局注册表，config reload 后会残留旧 client。
-- [ ] `laetibeat_lx` 已复制但未接入；QuickJS 线程模型需要专门验证。
+- [x] `laetibeat_lx` 已接入；每个 LX source 一个专用 worker 线程。
+- [ ] LX 歌词 / 封面 fallback、LX 内置平台搜索。
+- [ ] LX worker 目前串行处理命令；高并发需要池化与排队上限。
+- [ ] LX 脚本删除 / 替换脚本体 API（当前支持导入、启用、active、priority）。
+- [ ] fallback chain / 每步耗时写入 `PlaybackPlan`。
+- [ ] Web 管理面板（M9）尚未开始。
 - [ ] 已有 `/v1/stream` 403 mock upstream 集成测试；仍需更多 adapter/host 契约测试。
 - [ ] 没有 OpenAPI 文档。
 - [ ] 没有 Dockerfile / CI。
@@ -292,3 +359,5 @@ GET  /v1/stream/{token}
 - 2026-12-12：M2 external host 验证：网易云非 VIP 320k 全曲、VIP 128k 试听、LRC 歌词、代理 Range、direct 完整 headers。记录：直链必须使用完整 UA/Referer。
 - 2026-12-12：`/v1/stream` 增加上游 401/403/410 自动重解析一次；`StreamTarget` 记录 source/native/quality；补 mock upstream 集成测试。
 - 2026-12-12：M2 managed host：`host.rs` 负责 spawn、读取 listen 行、health check、parent watchdog、SIGTERM 回收；`/v1/health` 暴露 `managed_hosts`；config 支持 `binary` + `data_dir`。真实网易云 host 验证通过，server 退出后 host 进程被回收。
+- 2026-12-12：M3 LX fallback：`LxSource` 使用专用 worker 线程托管 QuickJS；脚本导入/启用/active/priority HTTP API；`netease -> wy`、`qq -> tx`；preview/错误自动 fallback；`origin=lx_fallback`、`scrobble_eligible=false`；fallback token 可刷新。补 worker、service、HTTP E2E 验证。
+- 2026-12-12：计划新增 M9 Web 管理面板（Navidrome-like），用于源配置、扫码登录、LX 脚本管理、状态/缓存/运维；第一阶段最小页面已列入 TODO。

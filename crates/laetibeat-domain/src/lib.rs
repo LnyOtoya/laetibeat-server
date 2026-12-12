@@ -14,7 +14,7 @@ pub use ids::{decode_pair, encode_pair, IdError, TrackRef};
 pub use model::{
     AlbumSummary, ArtistSummary, LyricDocument, PlaylistSummary, SearchGroup, SearchGroupStatus,
     SearchResponse, SearchResult, SourceCapabilities, SourceInfo, SourceKind, SourceStatus,
-    TrackSummary,
+    TrackMetadata, TrackSummary,
 };
 pub use playback::{
     Delivery, DeliveryMode, DirectPlayback, PlaybackOrigin, PlaybackPlan, ProxyPlayback,

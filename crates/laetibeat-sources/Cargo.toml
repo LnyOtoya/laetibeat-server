@@ -11,5 +11,6 @@ laetibeat_online = { path = "../laetibeat_online" }
 laetibeat_lx = { path = "../laetibeat_lx" }
 async-trait.workspace = true
 tokio.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

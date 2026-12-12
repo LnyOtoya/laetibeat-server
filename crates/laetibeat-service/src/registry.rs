@@ -4,7 +4,7 @@ use std::time::Duration;
 use futures::future::join_all;
 use laetibeat_domain::{
     MusicSource, SearchGroup, SearchGroupStatus, SearchResponse, SourceError, SourceInfo,
-    SourceStatus,
+    SourceKind, SourceStatus,
 };
 
 /// 已配置音源的注册表。
@@ -27,6 +27,13 @@ impl SourceRegistry {
         self.sources
             .iter()
             .find(|source| source.id() == source_id)
+            .cloned()
+    }
+
+    pub fn first_of_kind(&self, kind: SourceKind) -> Option<Arc<dyn MusicSource>> {
+        self.sources
+            .iter()
+            .find(|source| source.kind() == kind)
             .cloned()
     }
 

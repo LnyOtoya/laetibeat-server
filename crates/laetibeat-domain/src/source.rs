@@ -2,7 +2,7 @@ use async_trait::async_trait;
 
 use crate::{
     LyricDocument, ResolvedAudio, SearchResult, SourceCapabilities, SourceError, SourceKind,
-    SourceStatus, TrackSummary,
+    SourceStatus, TrackMetadata, TrackSummary,
 };
 
 /// 所有远程音源适配器实现的统一端口。
@@ -58,6 +58,33 @@ pub trait MusicSource: Send + Sync {
         let _ = (native_id, quality);
         Err(SourceError::not_implemented(
             "playback is not implemented for this source",
+        ))
+    }
+
+    /// 该音源可映射到的 LX platform（wy/tx/kw/kg/mg）。
+    fn lx_platform(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// 是否允许原生解析失败/试听时走 LX fallback。
+    fn lx_fallback_enabled(&self) -> bool {
+        false
+    }
+
+    /// 使用 LX 解析同平台曲目。
+    ///
+    /// `platform` 由主音源的 `lx_platform()` 提供；`metadata` 来自客户端搜索
+    /// 结果，用于构造 LX 脚本需要的 `LxMusicInfo`。
+    async fn resolve_fallback(
+        &self,
+        platform: &str,
+        native_id: &str,
+        metadata: &TrackMetadata,
+        quality: Option<&str>,
+    ) -> Result<ResolvedAudio, SourceError> {
+        let _ = (platform, native_id, metadata, quality);
+        Err(SourceError::not_implemented(
+            "LX fallback is not implemented for this source",
         ))
     }
 }

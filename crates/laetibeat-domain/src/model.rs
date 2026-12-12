@@ -215,6 +215,26 @@ pub struct SearchResponse {
     pub partial: bool,
 }
 
+/// 客户端在解析播放时携带的曲目元数据。
+///
+/// 在线源本身通常只需要 native id；LX fallback 需要标题/歌手/专辑/时长/
+/// 平台扩展字段来构造 `LxMusicInfo`。客户端应把搜索结果里的这些字段传回。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrackMetadata {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
+    /// 平台原始扩展字段，例如网易云/QQ 的 songId、strMediaMid 等。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LyricDocument {
     /// 原始歌词文本，可能是 LRC 或纯文本。

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,6 +21,7 @@ pub struct AppConfig {
 pub struct BuiltSources {
     pub sources: Vec<Arc<dyn MusicSource>>,
     pub hosts: HostManager,
+    pub lx_sources: HashMap<String, Arc<LxSource>>,
 }
 
 impl AppConfig {
@@ -46,6 +47,7 @@ impl AppConfig {
         }
 
         let mut sources: Vec<Arc<dyn MusicSource>> = Vec::new();
+        let mut lx_sources: HashMap<String, Arc<LxSource>> = HashMap::new();
         let hosts = HostManager::new();
 
         for source in &self.sources {
@@ -92,6 +94,7 @@ impl AppConfig {
                     token_env,
                     binary,
                     data_dir,
+                    lx_fallback,
                 } => {
                     if let Some(binary) = binary {
                         let data_dir = data_dir
@@ -119,6 +122,7 @@ impl AppConfig {
                                     SourceKind::Netease,
                                     base_url,
                                     Some(token),
+                                    *lx_fallback,
                                 )));
                             }
                             Err(error) => {
@@ -139,6 +143,7 @@ impl AppConfig {
                             SourceKind::Netease,
                             base_url,
                             token,
+                            *lx_fallback,
                         )));
                     } else {
                         tracing::warn!(
@@ -155,6 +160,7 @@ impl AppConfig {
                     token_env,
                     binary,
                     data_dir,
+                    lx_fallback,
                 } => {
                     if let Some(binary) = binary {
                         let data_dir = data_dir
@@ -182,6 +188,7 @@ impl AppConfig {
                                     SourceKind::Qq,
                                     base_url,
                                     Some(token),
+                                    *lx_fallback,
                                 )));
                             }
                             Err(error) => {
@@ -202,6 +209,7 @@ impl AppConfig {
                             SourceKind::Qq,
                             base_url,
                             token,
+                            *lx_fallback,
                         )));
                     } else {
                         tracing::warn!(
@@ -210,13 +218,29 @@ impl AppConfig {
                         );
                     }
                 }
-                SourceConfig::Lx { id, name, .. } => {
-                    sources.push(Arc::new(LxSource::new(id.clone(), display_name(name, id))));
+                SourceConfig::Lx { id, name, data_dir } => {
+                    let root = data_dir
+                        .clone()
+                        .unwrap_or_else(|| format!("{}/lx", self.server.data_dir));
+                    match LxSource::new(id.clone(), display_name(name, id), &root) {
+                        Ok(lx) => {
+                            let lx = Arc::new(lx);
+                            lx_sources.insert(id.clone(), Arc::clone(&lx));
+                            sources.push(lx);
+                        }
+                        Err(error) => {
+                            tracing::warn!(source = %id, %error, "failed to initialize LX source");
+                        }
+                    }
                 }
             }
         }
 
-        Ok(BuiltSources { sources, hosts })
+        Ok(BuiltSources {
+            sources,
+            hosts,
+            lx_sources,
+        })
     }
 }
 
@@ -279,6 +303,9 @@ pub enum SourceConfig {
         /// managed 模式的数据目录；默认 `{server.data_dir}/hosts/{id}`。
         #[serde(default)]
         data_dir: Option<String>,
+        /// 原生失败/试听时是否尝试 LX 同平台 fallback。
+        #[serde(default = "default_lx_fallback")]
+        lx_fallback: bool,
     },
     Qq {
         id: String,
@@ -294,6 +321,8 @@ pub enum SourceConfig {
         binary: Option<String>,
         #[serde(default)]
         data_dir: Option<String>,
+        #[serde(default = "default_lx_fallback")]
+        lx_fallback: bool,
     },
     Lx {
         id: String,
@@ -340,6 +369,10 @@ fn default_quality() -> String {
     "320k".to_string()
 }
 
+fn default_lx_fallback() -> bool {
+    true
+}
+
 fn display_name(name: &Option<String>, id: &str) -> String {
     name.clone().unwrap_or_else(|| id.to_string())
 }
@@ -383,6 +416,7 @@ mod tests {
             token_env: None,
             binary: None,
             data_dir: None,
+            lx_fallback: true,
         }
     }
 
@@ -429,6 +463,7 @@ mod tests {
             token_env: None,
             binary: Some("/definitely/missing/laetibeat_netease_host".to_string()),
             data_dir: Some("/tmp/laetibeat-test-managed-host".to_string()),
+            lx_fallback: true,
         }]);
 
         let built = config.build_sources(&reqwest::Client::new()).await.unwrap();

@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use laetibeat_domain::{
-    Delivery, DeliveryMode, DirectPlayback, ErrorCode, PlaybackPlan, ProxyPlayback, SourceError,
-    TrackRef,
+    Delivery, DeliveryMode, DirectPlayback, ErrorCode, MusicSource, PlaybackPlan, ProxyPlayback,
+    ResolvedAudio, SourceError, SourceKind, TrackMetadata, TrackRef,
 };
 use uuid::Uuid;
 
@@ -19,9 +19,17 @@ pub struct StreamTarget {
     pub headers: BTreeMap<String, String>,
     pub expires_at_ms: u64,
     /// 用于上游 URL 过期/403 时重新解析。
+    /// 实际解析出 URL 的音源（native 或 LX fallback）。
     pub source_id: String,
     pub native_id: String,
     pub quality: Option<String>,
+    pub fallback: Option<FallbackTarget>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FallbackTarget {
+    pub platform: String,
+    pub metadata: TrackMetadata,
 }
 
 /// 内存中的 stream token 表。
@@ -91,6 +99,7 @@ impl PlaybackService {
         registry: &SourceRegistry,
         track_ref: &TrackRef,
         quality: Option<&str>,
+        metadata: Option<&TrackMetadata>,
         delivery: Delivery,
     ) -> Result<PlaybackPlan, SourceError> {
         let source = registry.get(&track_ref.source_id).ok_or_else(|| {
@@ -113,9 +122,83 @@ impl PlaybackService {
                 }
             });
 
-        let resolved = source
+        let mut actual_source_id = track_ref.source_id.clone();
+        let mut active_fallback: Option<FallbackTarget> = None;
+
+        let mut resolved = match source
             .resolve(&track_ref.native_id, requested_quality)
-            .await?;
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(primary_error) => {
+                if should_try_lx_fallback(registry, &source, &primary_error, metadata) {
+                    let Some(metadata) = metadata else {
+                        return Err(primary_error);
+                    };
+                    match resolve_with_lx(registry, &source, track_ref, metadata, requested_quality)
+                        .await
+                    {
+                        Ok((lx_source, audio)) => {
+                            actual_source_id = lx_source.id().to_string();
+                            active_fallback = Some(FallbackTarget {
+                                platform: source.lx_platform().unwrap_or_default().to_string(),
+                                metadata: metadata.clone(),
+                            });
+                            audio
+                        }
+                        Err(fallback_error) => {
+                            return Err(fallback_exhausted(
+                                &primary_error,
+                                &fallback_error,
+                                &track_ref.source_id,
+                            ));
+                        }
+                    }
+                } else {
+                    return Err(primary_error);
+                }
+            }
+        };
+
+        // 原生只返回试听时，按当前项目既有策略尝试 LX 完整音源；fail 则报错。
+        if resolved.is_preview && source.lx_fallback_enabled() {
+            if let (Some(platform), Some(metadata)) = (source.lx_platform(), metadata) {
+                if registry.first_of_kind(SourceKind::Lx).is_none() {
+                    tracing::warn!(
+                        source = source.id(),
+                        "primary returned preview, but no LX source is configured"
+                    );
+                } else {
+                    match resolve_with_lx(registry, &source, track_ref, metadata, requested_quality)
+                        .await
+                    {
+                        Ok((lx_source, audio)) => {
+                            actual_source_id = lx_source.id().to_string();
+                            active_fallback = Some(FallbackTarget {
+                                platform: platform.to_string(),
+                                metadata: metadata.clone(),
+                            });
+                            resolved = audio;
+                        }
+                        Err(fallback_error) => {
+                            return Err(SourceError::new(
+                                ErrorCode::FallbackExhausted,
+                                format!(
+                                    "primary returned preview; LX fallback failed: {}",
+                                    fallback_error.message
+                                ),
+                            )
+                            .with_source(track_ref.source_id.clone()));
+                        }
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    source = source.id(),
+                    "primary returned preview, but metadata/platform is missing; LX fallback skipped"
+                );
+            }
+        }
 
         if resolved.url.trim().is_empty() {
             return Err(
@@ -133,9 +216,10 @@ impl PlaybackService {
             url: resolved.url.clone(),
             headers: resolved.headers.clone(),
             expires_at_ms,
-            source_id: track_ref.source_id.clone(),
+            source_id: actual_source_id,
             native_id: track_ref.native_id.clone(),
             quality: requested_quality.map(str::to_string),
+            fallback: active_fallback,
         });
         let proxy = ProxyPlayback {
             url: format!("/v1/stream/{token}"),
@@ -212,9 +296,21 @@ impl PlaybackService {
             .with_source(target.source_id.clone())
         })?;
 
-        let resolved = source
-            .resolve(&target.native_id, target.quality.as_deref())
-            .await?;
+        let resolved = if let Some(fallback) = &target.fallback {
+            source
+                .resolve_fallback(
+                    &fallback.platform,
+                    &target.native_id,
+                    &fallback.metadata,
+                    target.quality.as_deref(),
+                )
+                .await?
+        } else {
+            source
+                .resolve(&target.native_id, target.quality.as_deref())
+                .await?
+        };
+
         if resolved.url.trim().is_empty() {
             return Err(
                 SourceError::playback_unavailable("source returned an empty playback URL")
@@ -234,10 +330,71 @@ impl PlaybackService {
             source_id: target.source_id.clone(),
             native_id: target.native_id.clone(),
             quality: target.quality.clone(),
+            fallback: target.fallback.clone(),
         };
         self.tokens.replace(token, refreshed.clone());
         Ok(refreshed)
     }
+}
+
+fn should_try_lx_fallback(
+    registry: &SourceRegistry,
+    source: &Arc<dyn MusicSource>,
+    error: &SourceError,
+    metadata: Option<&TrackMetadata>,
+) -> bool {
+    source.lx_fallback_enabled()
+        && source.lx_platform().is_some()
+        && metadata.is_some()
+        && registry.first_of_kind(SourceKind::Lx).is_some()
+        && !matches!(
+            error.code,
+            ErrorCode::Unauthorized
+                | ErrorCode::SourceAuthRequired
+                | ErrorCode::SourceNotConfigured
+        )
+}
+
+async fn resolve_with_lx(
+    registry: &SourceRegistry,
+    source: &Arc<dyn MusicSource>,
+    track_ref: &TrackRef,
+    metadata: &TrackMetadata,
+    quality: Option<&str>,
+) -> Result<(Arc<dyn MusicSource>, ResolvedAudio), SourceError> {
+    let platform = source.lx_platform().ok_or_else(|| {
+        SourceError::unsupported("source has no LX platform mapping")
+            .with_source(source.id().to_string())
+    })?;
+    let lx = registry.first_of_kind(SourceKind::Lx).ok_or_else(|| {
+        SourceError::new(
+            ErrorCode::SourceNotConfigured,
+            "LX source is not configured",
+        )
+        .with_source("lx")
+    })?;
+
+    let audio = lx
+        .resolve_fallback(platform, &track_ref.native_id, metadata, quality)
+        .await?;
+    Ok((lx, audio))
+}
+
+fn fallback_exhausted(
+    primary: &SourceError,
+    fallback: &SourceError,
+    source_id: &str,
+) -> SourceError {
+    let mut error = SourceError::new(
+        ErrorCode::FallbackExhausted,
+        format!(
+            "primary failed: {}; LX fallback failed: {}",
+            primary.message, fallback.message
+        ),
+    )
+    .with_source(source_id.to_string());
+    error.retryable = primary.retryable || fallback.retryable;
+    error
 }
 
 fn now_ms() -> u64 {
@@ -252,7 +409,8 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use laetibeat_domain::{
-        MusicSource, ResolvedAudio, SearchResult, SourceCapabilities, SourceKind, SourceStatus,
+        MusicSource, PlaybackOrigin, ResolvedAudio, SearchResult, SourceCapabilities, SourceKind,
+        SourceStatus, TrackMetadata,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -318,6 +476,7 @@ mod tests {
                 &registry(),
                 &TrackRef::new("fake", "1"),
                 None,
+                None,
                 Delivery::Proxy,
             )
             .await
@@ -336,6 +495,7 @@ mod tests {
             .resolve(
                 &registry(),
                 &TrackRef::new("fake", "1"),
+                None,
                 None,
                 Delivery::Auto,
             )
@@ -417,6 +577,7 @@ mod tests {
                 &registry,
                 &TrackRef::new("rotating", "1"),
                 None,
+                None,
                 Delivery::Proxy,
             )
             .await
@@ -435,5 +596,241 @@ mod tests {
         assert!(refreshed.url.ends_with("/1.mp3"));
         let stored = service.tokens().get(&token).expect("refreshed target");
         assert!(stored.url.ends_with("/1.mp3"));
+    }
+
+    struct PreviewSource;
+
+    #[async_trait]
+    impl MusicSource for PreviewSource {
+        fn id(&self) -> &str {
+            "preview"
+        }
+
+        fn name(&self) -> &str {
+            "Preview"
+        }
+
+        fn kind(&self) -> SourceKind {
+            SourceKind::Netease
+        }
+
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::default()
+        }
+
+        fn lx_platform(&self) -> Option<&'static str> {
+            Some("wy")
+        }
+
+        fn lx_fallback_enabled(&self) -> bool {
+            true
+        }
+
+        async fn status(&self) -> SourceStatus {
+            SourceStatus::online()
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            _limit: u32,
+            _offset: u32,
+        ) -> Result<SearchResult, SourceError> {
+            Ok(SearchResult::default())
+        }
+
+        async fn resolve(
+            &self,
+            _native_id: &str,
+            _quality: Option<&str>,
+        ) -> Result<ResolvedAudio, SourceError> {
+            Ok(ResolvedAudio {
+                url: "https://native.example/preview.mp3".to_string(),
+                direct_safe: true,
+                is_preview: true,
+                scrobble_eligible: true,
+                seekable: true,
+                ..Default::default()
+            })
+        }
+    }
+
+    struct AuthSource;
+
+    #[async_trait]
+    impl MusicSource for AuthSource {
+        fn id(&self) -> &str {
+            "auth"
+        }
+
+        fn name(&self) -> &str {
+            "Auth"
+        }
+
+        fn kind(&self) -> SourceKind {
+            SourceKind::Netease
+        }
+
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::default()
+        }
+
+        fn lx_platform(&self) -> Option<&'static str> {
+            Some("wy")
+        }
+
+        fn lx_fallback_enabled(&self) -> bool {
+            true
+        }
+
+        async fn status(&self) -> SourceStatus {
+            SourceStatus::online()
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            _limit: u32,
+            _offset: u32,
+        ) -> Result<SearchResult, SourceError> {
+            Ok(SearchResult::default())
+        }
+
+        async fn resolve(
+            &self,
+            _native_id: &str,
+            _quality: Option<&str>,
+        ) -> Result<ResolvedAudio, SourceError> {
+            Err(SourceError::auth_required("login required"))
+        }
+    }
+
+    struct FakeLxSource {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl MusicSource for FakeLxSource {
+        fn id(&self) -> &str {
+            "lx"
+        }
+
+        fn name(&self) -> &str {
+            "LX"
+        }
+
+        fn kind(&self) -> SourceKind {
+            SourceKind::Lx
+        }
+
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::default()
+        }
+
+        async fn status(&self) -> SourceStatus {
+            SourceStatus::online()
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            _limit: u32,
+            _offset: u32,
+        ) -> Result<SearchResult, SourceError> {
+            Ok(SearchResult::default())
+        }
+
+        async fn resolve_fallback(
+            &self,
+            _platform: &str,
+            _native_id: &str,
+            _metadata: &TrackMetadata,
+            _quality: Option<&str>,
+        ) -> Result<ResolvedAudio, SourceError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ResolvedAudio {
+                url: "https://lx.example/full.mp3".to_string(),
+                direct_safe: true,
+                is_preview: false,
+                scrobble_eligible: false,
+                seekable: true,
+                origin: PlaybackOrigin::LxFallback,
+                ..Default::default()
+            })
+        }
+    }
+
+    fn metadata() -> TrackMetadata {
+        TrackMetadata {
+            title: "Song".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            duration_ms: 180_000,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_uses_lx_fallback() {
+        let lx = Arc::new(FakeLxSource {
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let registry = SourceRegistry::new(vec![Arc::new(PreviewSource), lx.clone()]);
+        let service = PlaybackService::new(StreamTokenStore::new(), "320k");
+
+        let plan = service
+            .resolve(
+                &registry,
+                &TrackRef::new("preview", "1"),
+                None,
+                Some(&metadata()),
+                Delivery::Proxy,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(plan.origin, PlaybackOrigin::LxFallback);
+        assert!(!plan.is_preview);
+        assert!(!plan.scrobble_eligible);
+        assert!(plan.proxy.is_some());
+        assert_eq!(lx.calls.load(Ordering::SeqCst), 1);
+
+        let token = plan
+            .proxy
+            .as_ref()
+            .unwrap()
+            .url
+            .trim_start_matches("/v1/stream/")
+            .to_string();
+        let target = service.tokens().get(&token).expect("fallback target");
+        assert_eq!(target.source_id, "lx");
+        assert!(target.fallback.is_some());
+
+        let refreshed = service.refresh(&registry, &token, &target).await.unwrap();
+        assert!(refreshed.url.ends_with("full.mp3"));
+        assert_eq!(lx.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn auth_error_does_not_trigger_lx_fallback() {
+        let lx = Arc::new(FakeLxSource {
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let registry = SourceRegistry::new(vec![Arc::new(AuthSource), lx.clone()]);
+        let service = PlaybackService::new(StreamTokenStore::new(), "320k");
+
+        let error = service
+            .resolve(
+                &registry,
+                &TrackRef::new("auth", "1"),
+                None,
+                Some(&metadata()),
+                Delivery::Auto,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::SourceAuthRequired);
+        assert_eq!(lx.calls.load(Ordering::SeqCst), 0);
     }
 }
