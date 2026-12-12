@@ -107,11 +107,26 @@ M1 验证记录（2026-12-12）：
 
 ### M2：网易云 host + 代理
 
-- [ ] 用 `laetibeat_netease_host` 跑通 external host 模式。
-- [ ] 验证 Referer/UA、试听 `is_preview`、`scrobble_eligible`。
-- [ ] `/v1/stream` 对上游 403/过期 URL 重解析一次。
+- [x] 用 `laetibeat_netease_host` 跑通 external host 模式。
+- [x] 验证 Referer/UA、试听 `is_preview`、`scrobble_eligible`。
+- [x] `/v1/stream` 对上游 403/过期 URL 重解析一次（token 原地刷新 + mock upstream 集成测试）。
 - [ ] 支持 managed host：server 拉起 host、读 listen 行、健康检查、退出回收。
-- [ ] 音质参数（默认 320k）和 per-source 覆盖。
+- [x] 默认 320k 验证：非 VIP 返回 320k 全曲；VIP 无 Cookie 时返回 128k 试听。
+- [ ] per-source 音质覆盖。
+- [ ] 在线源 `track` 详情：host 没有 song detail 端点，当前返回 501。
+- [ ] 网易云登录 / 扫码：无 Cookie 时 VIP 曲目只能是试听。
+
+M2 验证记录（2026-12-12）：
+
+- `laetibeat_netease_host` external 模式，`has_cookie=false`，health OK。
+- `/v1/sources`：`online=true / authenticated=false`。
+- `/v1/search?q=周杰伦`：返回歌曲，`reference` 可解析。
+- 非 VIP `5257138`：320k MP3 全曲，13MB / 319s，`is_preview=false`，`scrobble_eligible=true`。
+- VIP `509781655`：128k MP3 试听，`is_preview=true`，`scrobble_eligible=false`。
+- `PlaybackPlan`：direct headers 带 Referer/UA，`enforce_https=true`，`requires_local_proxy=true`。
+- `delivery=proxy`：省略 direct，只返回 `/v1/stream`。
+- 代理流 Range 206；`ffprobe` 识别 MP3 320k；直链需使用完整 UA/Referer，UA 缩短会导致响应截断。
+- 歌词接口返回 LRC；封面 URL 可直接访问。
 
 ### M3：洛雪 fallback
 
@@ -225,15 +240,18 @@ GET  /v1/stream/{token}
 - [ ] `Auth` 仍只有单 token，没有用户/API key 模型。
 - [ ] stream token 存在内存，重启失效；后续改 HMAC 或 SQLite。
 - [ ] `/v1/stream` 目前没有并发上限、超时和访问日志脱敏。
-- [ ] 上游 403/过期 URL 还没有自动重解析。
+- [x] 上游 403/过期 URL 自动重解析一次（`StreamTokenStore::replace` + `/v1/stream` 重试）。
 - [ ] Subsonic 歌词缓存未补；封面代理和搜索 offset 已补。
 - [ ] 封面代理目前要求 Bearer；后续改成短期签名 URL，方便 `<img>` / 原生图片加载器。
 - [ ] `direct` 播放 URL 可能包含上游凭据（如 Navidrome `u/t/s`）；客户端必须按 secret 处理，不能写日志；`delivery=proxy` 已省略 direct。
+- [ ] 在线源 direct 必须使用 `PlaybackPlan.direct.headers` 的完整 UA/Referer；实测缩短 UA 会导致响应截断。
+- [ ] 在线源 `track` 详情仍为 501；需要 host 增加 song detail 端点，或 adapter 缓存搜索结果。
+- [ ] 网易云未登录时 VIP 曲目是试听；需要扫码/Cookie 登录后才能播完整音源。
 - [ ] Online 搜索一次发三个请求（song/album/playlist），后续可并行或合并 host 端点。
 - [ ] `OnlineSource::status` 依赖 host 的 `platform_statuses`；host 不可用时返回 offline。
 - [ ] `laetibeat_remote` 使用全局注册表，config reload 后会残留旧 client。
 - [ ] `laetibeat_lx` 已复制但未接入；QuickJS 线程模型需要专门验证。
-- [ ] 没有集成测试和 mock upstream。
+- [ ] 已有 `/v1/stream` 403 mock upstream 集成测试；仍需更多 adapter/host 契约测试。
 - [ ] 没有 OpenAPI 文档。
 - [ ] 没有 Dockerfile / CI。
 - [ ] 没有 LICENSE / THIRD_PARTY_NOTICES（发布前必须补）。
@@ -266,3 +284,5 @@ GET  /v1/stream/{token}
 - 2026-12-12：安全/配置加固：source id 唯一/非空/无 NUL 校验；Bearer token 改为 constant-time 比较；补 auth/config 单元测试。
 - 2026-12-12：M1 通过真实 Navidrome 0.64.2 验证（搜索/详情/歌词/封面/HEAD/Range/FLAC/direct+proxy）。修复：Subsonic 局域网 HTTP 直连不再强制 HTTPS；`delivery=proxy` 不再返回带凭据的直链。
 - 2026-12-12：补 playback policy 单元测试：`delivery=proxy` 省略 direct；`auto` 使用 adapter 的 `enforce_https`。
+- 2026-12-12：M2 external host 验证：网易云非 VIP 320k 全曲、VIP 128k 试听、LRC 歌词、代理 Range、direct 完整 headers。记录：直链必须使用完整 UA/Referer。
+- 2026-12-12：`/v1/stream` 增加上游 401/403/410 自动重解析一次；`StreamTarget` 记录 source/native/quality；补 mock upstream 集成测试。

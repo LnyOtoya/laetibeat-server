@@ -9,6 +9,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use laetibeat_domain::{decode_pair, Delivery, SourceInfo, TrackRef};
+use laetibeat_service::StreamTarget;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -219,7 +220,31 @@ async fn stream(
         .get(&token)
         .ok_or_else(|| ApiError::not_found("stream token not found or expired"))?;
 
-    let mut request = state.http.get(&target.url);
+    let mut upstream = fetch_upstream(&state.http, &target, &headers).await?;
+
+    // 上游 URL 可能过期或被防盗链拒绝；重新解析一次，并复用同一个 token。
+    if matches!(upstream.status().as_u16(), 401 | 403 | 410) {
+        let rejected = upstream.status();
+        tracing::info!(%token, %rejected, "upstream stream rejected; refreshing URL");
+        drop(upstream);
+
+        let refreshed = state
+            .playback
+            .refresh(&state.registry, &token, &target)
+            .await
+            .map_err(ApiError::from_source)?;
+        upstream = fetch_upstream(&state.http, &refreshed, &headers).await?;
+    }
+
+    proxy_response(upstream)
+}
+
+async fn fetch_upstream(
+    http: &reqwest::Client,
+    target: &StreamTarget,
+    headers: &HeaderMap,
+) -> Result<reqwest::Response, ApiError> {
+    let mut request = http.get(&target.url);
     for (name, value) in &target.headers {
         request = request.header(name.as_str(), value.as_str());
     }
@@ -229,11 +254,13 @@ async fn stream(
         }
     }
 
-    let upstream = request
+    request
         .send()
         .await
-        .map_err(|error| ApiError::upstream(format!("upstream stream failed: {error}")))?;
+        .map_err(|error| ApiError::upstream(format!("upstream stream failed: {error}")))
+}
 
+fn proxy_response(upstream: reqwest::Response) -> Result<Response, ApiError> {
     let status = upstream.status();
     let mut builder = Response::builder().status(status);
     for header in [
@@ -259,4 +286,148 @@ async fn stream(
 fn parse_track_ref(raw: &str) -> Result<TrackRef, ApiError> {
     TrackRef::decode(raw)
         .map_err(|error| ApiError::bad_request(format!("invalid track reference: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use axum::http::{Request, StatusCode};
+    use axum::response::IntoResponse;
+    use laetibeat_domain::{
+        MusicSource, ResolvedAudio, SearchResult, SourceCapabilities, SourceError, SourceKind,
+        SourceStatus,
+    };
+    use laetibeat_service::{PlaybackService, SourceRegistry, StreamTokenStore};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tower::ServiceExt;
+
+    use crate::auth::Auth;
+    use crate::config::{AppConfig, ServerConfig};
+    use crate::state::AppState;
+
+    async fn mock_stream(State(counter): State<Arc<AtomicUsize>>) -> Response {
+        if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+            return (StatusCode::FORBIDDEN, "expired").into_response();
+        }
+
+        let mut response = Response::new(Body::from("audio-bytes"));
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("audio/mpeg"));
+        response
+    }
+
+    struct FakeSource {
+        url: String,
+    }
+
+    #[async_trait]
+    impl MusicSource for FakeSource {
+        fn id(&self) -> &str {
+            "fake"
+        }
+
+        fn name(&self) -> &str {
+            "Fake"
+        }
+
+        fn kind(&self) -> SourceKind {
+            SourceKind::Netease
+        }
+
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::default()
+        }
+
+        async fn status(&self) -> SourceStatus {
+            SourceStatus::online()
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            _limit: u32,
+            _offset: u32,
+        ) -> Result<SearchResult, SourceError> {
+            Ok(SearchResult::default())
+        }
+
+        async fn resolve(
+            &self,
+            _native_id: &str,
+            _quality: Option<&str>,
+        ) -> Result<ResolvedAudio, SourceError> {
+            Ok(ResolvedAudio {
+                url: self.url.clone(),
+                direct_safe: false,
+                enforce_https: false,
+                seekable: true,
+                scrobble_eligible: true,
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_retries_after_upstream_403() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = Router::new()
+            .route("/stream", get(mock_stream))
+            .with_state(counter.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+
+        let registry = Arc::new(SourceRegistry::new(vec![Arc::new(FakeSource {
+            url: format!("http://{addr}/stream"),
+        })]));
+        let playback = Arc::new(PlaybackService::new(StreamTokenStore::new(), "320k"));
+        let plan = playback
+            .resolve(
+                &registry,
+                &TrackRef::new("fake", "1"),
+                None,
+                Delivery::Proxy,
+            )
+            .await
+            .unwrap();
+        let token = plan
+            .proxy
+            .as_ref()
+            .unwrap()
+            .url
+            .trim_start_matches("/v1/stream/")
+            .to_string();
+
+        let config = AppConfig {
+            server: ServerConfig::default(),
+            sources: Vec::new(),
+        };
+        let state = AppState {
+            registry,
+            playback,
+            auth: Auth::new(None),
+            config: Arc::new(config),
+            http: reqwest::Client::new(),
+        };
+        let app = router(state);
+
+        let request = Request::builder()
+            .uri(format!("/v1/stream/{token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"audio-bytes");
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
 }

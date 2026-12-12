@@ -1179,6 +1179,7 @@ name = "laetibeat-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "bytes",
  "clap",
@@ -1194,6 +1195,7 @@ dependencies = [
  "subtle",
  "tokio",
  "toml",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "uuid",

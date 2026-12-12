@@ -18,6 +18,10 @@ pub struct StreamTarget {
     pub url: String,
     pub headers: BTreeMap<String, String>,
     pub expires_at_ms: u64,
+    /// 用于上游 URL 过期/403 时重新解析。
+    pub source_id: String,
+    pub native_id: String,
+    pub quality: Option<String>,
 }
 
 /// 内存中的 stream token 表。
@@ -48,6 +52,18 @@ impl StreamTokenStore {
         let now = now_ms();
         inner.retain(|_, value| value.expires_at_ms > now);
         inner.get(token).cloned()
+    }
+
+    /// 用新的上游目标替换已有 token；token 本身保持不变。
+    pub fn replace(&self, token: &str, target: StreamTarget) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        if !inner.contains_key(token) {
+            return false;
+        }
+        inner.insert(token.to_string(), target);
+        true
     }
 }
 
@@ -117,6 +133,9 @@ impl PlaybackService {
             url: resolved.url.clone(),
             headers: resolved.headers.clone(),
             expires_at_ms,
+            source_id: track_ref.source_id.clone(),
+            native_id: track_ref.native_id.clone(),
+            quality: requested_quality.map(str::to_string),
         });
         let proxy = ProxyPlayback {
             url: format!("/v1/stream/{token}"),
@@ -177,6 +196,48 @@ impl PlaybackService {
             seekable: resolved.seekable,
         })
     }
+
+    /// 上游 URL 过期/403 时重新解析，并用同一 token 替换目标。
+    pub async fn refresh(
+        &self,
+        registry: &SourceRegistry,
+        token: &str,
+        target: &StreamTarget,
+    ) -> Result<StreamTarget, SourceError> {
+        let source = registry.get(&target.source_id).ok_or_else(|| {
+            SourceError::new(
+                ErrorCode::SourceNotConfigured,
+                format!("source not configured: {}", target.source_id),
+            )
+            .with_source(target.source_id.clone())
+        })?;
+
+        let resolved = source
+            .resolve(&target.native_id, target.quality.as_deref())
+            .await?;
+        if resolved.url.trim().is_empty() {
+            return Err(
+                SourceError::playback_unavailable("source returned an empty playback URL")
+                    .with_source(target.source_id.clone()),
+            );
+        }
+
+        let now = now_ms();
+        let expires_at_ms = resolved
+            .expires_at_ms
+            .unwrap_or(now.saturating_add(self.proxy_ttl_ms));
+
+        let refreshed = StreamTarget {
+            url: resolved.url,
+            headers: resolved.headers,
+            expires_at_ms,
+            source_id: target.source_id.clone(),
+            native_id: target.native_id.clone(),
+            quality: target.quality.clone(),
+        };
+        self.tokens.replace(token, refreshed.clone());
+        Ok(refreshed)
+    }
 }
 
 fn now_ms() -> u64 {
@@ -193,6 +254,7 @@ mod tests {
     use laetibeat_domain::{
         MusicSource, ResolvedAudio, SearchResult, SourceCapabilities, SourceKind, SourceStatus,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     struct FakeSource;
@@ -288,5 +350,90 @@ mod tests {
             plan.fallback,
             vec![DeliveryMode::Direct, DeliveryMode::Proxy]
         );
+    }
+
+    struct RotatingSource {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl MusicSource for RotatingSource {
+        fn id(&self) -> &str {
+            "rotating"
+        }
+
+        fn name(&self) -> &str {
+            "Rotating"
+        }
+
+        fn kind(&self) -> SourceKind {
+            SourceKind::Netease
+        }
+
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::default()
+        }
+
+        async fn status(&self) -> SourceStatus {
+            SourceStatus::online()
+        }
+
+        async fn search(
+            &self,
+            _query: &str,
+            _limit: u32,
+            _offset: u32,
+        ) -> Result<SearchResult, SourceError> {
+            Ok(SearchResult::default())
+        }
+
+        async fn resolve(
+            &self,
+            _native_id: &str,
+            _quality: Option<&str>,
+        ) -> Result<ResolvedAudio, SourceError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ResolvedAudio {
+                url: format!("http://example.test/{call}.mp3"),
+                direct_safe: true,
+                enforce_https: true,
+                headers: BTreeMap::from([("Referer".to_string(), "https://music.163.com/".into())]),
+                seekable: true,
+                scrobble_eligible: true,
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_replaces_stream_target() {
+        let service = PlaybackService::new(StreamTokenStore::new(), "320k");
+        let registry = SourceRegistry::new(vec![Arc::new(RotatingSource {
+            calls: AtomicUsize::new(0),
+        })]);
+
+        let plan = service
+            .resolve(
+                &registry,
+                &TrackRef::new("rotating", "1"),
+                None,
+                Delivery::Proxy,
+            )
+            .await
+            .unwrap();
+        let token = plan
+            .proxy
+            .as_ref()
+            .unwrap()
+            .url
+            .trim_start_matches("/v1/stream/")
+            .to_string();
+        let first = service.tokens().get(&token).expect("first target");
+        assert!(first.url.ends_with("/0.mp3"));
+
+        let refreshed = service.refresh(&registry, &token, &first).await.unwrap();
+        assert!(refreshed.url.ends_with("/1.mp3"));
+        let stored = service.tokens().get(&token).expect("refreshed target");
+        assert!(stored.url.ends_with("/1.mp3"));
     }
 }
