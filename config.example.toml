@@ -1,0 +1,49 @@
+# Laetibeat Server 示例配置
+#
+# 复制为 config.toml 后修改。config.toml 已在 .gitignore 中忽略。
+# 敏感信息建议用环境变量，不要把 Cookie / 密码写进仓库。
+
+[server]
+# embedded: 客户端拉起，loopback + 随机 token
+# nas: 独立部署（第一版先不做）
+profile = "embedded"
+listen = "127.0.0.1:0"
+data_dir = "./data"
+default_quality = "320k"
+# token 也可以由 LAETIBEAT_SERVER_TOKEN 或 --token 提供。
+# token = "dev"
+
+# Navidrome / OpenSubsonic 音源
+[[sources]]
+id = "navidrome-home"
+kind = "subsonic"
+name = "Navidrome"
+base_url = "https://nav.example.com"
+# api_key | token
+auth = "api_key"
+# Token 鉴权时填写：
+# username = "your-user"
+# 密钥从环境变量读取；也可以临时用 secret = "..."
+secret_env = "NAVIDROME_API_KEY"
+
+# 网易云音乐（通过 laetibeat_netease_host）
+[[sources]]
+id = "netease-default"
+kind = "netease"
+name = "网易云音乐"
+base_url = "http://127.0.0.1:18081"
+token_env = "NETEASE_HOST_TOKEN"
+
+# QQ 音乐占位（host 已有搜索/URL/歌词/歌单读取；收藏等尚未补全）
+[[sources]]
+id = "qq-default"
+kind = "qq"
+name = "QQ 音乐"
+base_url = "http://127.0.0.1:18082"
+token_env = "QQ_HOST_TOKEN"
+
+# 洛雪音源占位（运行时接入在后续里程碑）
+[[sources]]
+id = "lx-default"
+kind = "lx"
+name = "洛雪音源"

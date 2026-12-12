@@ -1,0 +1,7 @@
+//! 用例层：音源注册表、聚合搜索、播放解析、流 token。
+
+pub mod playback;
+pub mod registry;
+
+pub use playback::{PlaybackService, StreamTarget, StreamTokenStore};
+pub use registry::SourceRegistry;

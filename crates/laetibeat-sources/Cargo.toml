@@ -1,0 +1,15 @@
+[package]
+name = "laetibeat-sources"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+laetibeat-domain = { path = "../laetibeat-domain" }
+laetibeat_remote = { path = "../laetibeat_remote" }
+laetibeat_online = { path = "../laetibeat_online" }
+laetibeat_lx = { path = "../laetibeat_lx" }
+async-trait.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

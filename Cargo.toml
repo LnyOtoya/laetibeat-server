@@ -1,0 +1,35 @@
+[workspace]
+members = [
+    "crates/laetibeat-domain",
+    "crates/laetibeat-sources",
+    "crates/laetibeat-service",
+    "crates/laetibeat-server",
+    "crates/laetibeat_lx",
+    "crates/laetibeat_online",
+    "crates/laetibeat_remote",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+axum = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+bytes = "1"
+http = "1"
+anyhow = "1"

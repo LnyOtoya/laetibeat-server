@@ -1,0 +1,24 @@
+[package]
+name = "laetibeat_lx"
+version = "0.1.0"
+edition = "2021"
+description = "Independent LX Music custom source host for Laetibeat"
+license = "MIT"
+
+[dependencies]
+rquickjs = { version = "0.14", features = ["array-buffer", "bindgen", "parallel"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "form", "query", "rustls"] }
+base64 = "0.22"
+md5 = "0.7"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+rsa = { version = "0.10", features = ["encoding", "hazmat"] }
+html-escape = "0.2"
+sha1 = "0.10"
+log = "0.4"
+flate2 = "1"
+# 部分中文老接口（QQ 歌单搜索等）声明 utf-8 但实际返回 GBK
+encoding_rs = "0.8"
