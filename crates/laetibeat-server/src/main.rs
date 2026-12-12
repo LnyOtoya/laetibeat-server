@@ -1,6 +1,7 @@
 mod auth;
 mod config;
 mod error;
+mod host;
 mod routes;
 mod state;
 
@@ -75,23 +76,26 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("cannot create data dir {}", config.server.data_dir))?;
 
     let token = resolve_token(&config)?;
-    let sources = config.build_sources()?;
-    tracing::info!(
-        profile = %config.server.profile,
-        data_dir = %config.server.data_dir,
-        sources = sources.len(),
-        "starting laetibeat-server"
-    );
-
-    let registry = Arc::new(SourceRegistry::new(sources));
-    let playback = Arc::new(PlaybackService::new(
-        StreamTokenStore::new(),
-        config.server.default_quality.clone(),
-    ));
     let http = reqwest::Client::builder()
         .user_agent("Laetibeat/0.1")
         .build()
         .context("cannot build HTTP client")?;
+
+    let built = config.build_sources(&http).await?;
+    let hosts = built.hosts.clone();
+    tracing::info!(
+        profile = %config.server.profile,
+        data_dir = %config.server.data_dir,
+        sources = built.sources.len(),
+        managed_hosts = hosts.len(),
+        "starting laetibeat-server"
+    );
+
+    let registry = Arc::new(SourceRegistry::new(built.sources));
+    let playback = Arc::new(PlaybackService::new(
+        StreamTokenStore::new(),
+        config.server.default_quality.clone(),
+    ));
 
     let state = AppState {
         registry,
@@ -99,6 +103,7 @@ async fn main() -> anyhow::Result<()> {
         auth: Auth::new(token.clone()),
         config: Arc::new(config.clone()),
         http,
+        hosts: hosts.clone(),
     };
     let app = routes::router(state);
 
@@ -124,6 +129,8 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("server failed")?;
+
+    hosts.shutdown().await;
 
     Ok(())
 }

@@ -8,12 +8,19 @@ use laetibeat_remote::{SubsonicAuthMode, SubsonicConfig};
 use laetibeat_sources::{LxSource, OnlineSource, SubsonicSource};
 use serde::Deserialize;
 
+use crate::host::{start_managed_host, HostManager};
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
     pub sources: Vec<SourceConfig>,
+}
+
+pub struct BuiltSources {
+    pub sources: Vec<Arc<dyn MusicSource>>,
+    pub hosts: HostManager,
 }
 
 impl AppConfig {
@@ -23,7 +30,7 @@ impl AppConfig {
         toml::from_str(&raw).with_context(|| format!("cannot parse {}", path.display()))
     }
 
-    pub fn build_sources(&self) -> anyhow::Result<Vec<Arc<dyn MusicSource>>> {
+    pub async fn build_sources(&self, http: &reqwest::Client) -> anyhow::Result<BuiltSources> {
         let mut seen = HashSet::new();
         for source in &self.sources {
             let id = source.id();
@@ -39,6 +46,7 @@ impl AppConfig {
         }
 
         let mut sources: Vec<Arc<dyn MusicSource>> = Vec::new();
+        let hosts = HostManager::new();
 
         for source in &self.sources {
             match source {
@@ -82,15 +90,62 @@ impl AppConfig {
                     base_url,
                     token,
                     token_env,
+                    binary,
+                    data_dir,
                 } => {
-                    let token = resolve_optional_secret(token, token_env);
-                    sources.push(Arc::new(OnlineSource::new(
-                        id.clone(),
-                        display_name(name, id),
-                        SourceKind::Netease,
-                        base_url.clone(),
-                        token,
-                    )));
+                    if let Some(binary) = binary {
+                        let data_dir = data_dir
+                            .clone()
+                            .unwrap_or_else(|| format!("{}/hosts/{id}", self.server.data_dir));
+                        match start_managed_host(
+                            id,
+                            Path::new(binary),
+                            Path::new(&data_dir),
+                            "LAETIBEAT_NETEASE_ADDR",
+                            "LAETIBEAT_NETEASE_TOKEN",
+                            "LAETIBEAT_NETEASE_DATA_DIR",
+                            http,
+                        )
+                        .await
+                        {
+                            Ok(host) => {
+                                let base_url = host.base_url.clone();
+                                let token = host.token.clone();
+                                hosts.adopt(host);
+                                tracing::info!(source = %id, %base_url, "managed NetEase host attached");
+                                sources.push(Arc::new(OnlineSource::new(
+                                    id.clone(),
+                                    display_name(name, id),
+                                    SourceKind::Netease,
+                                    base_url,
+                                    Some(token),
+                                )));
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    source = %id,
+                                    %error,
+                                    "failed to start managed NetEase host"
+                                );
+                            }
+                        }
+                    } else if let Some(base_url) =
+                        base_url.as_deref().filter(|value| !value.trim().is_empty())
+                    {
+                        let token = resolve_optional_secret(token, token_env);
+                        sources.push(Arc::new(OnlineSource::new(
+                            id.clone(),
+                            display_name(name, id),
+                            SourceKind::Netease,
+                            base_url,
+                            token,
+                        )));
+                    } else {
+                        tracing::warn!(
+                            source = %id,
+                            "NetEase source needs binary (managed) or base_url (external)"
+                        );
+                    }
                 }
                 SourceConfig::Qq {
                     id,
@@ -98,15 +153,62 @@ impl AppConfig {
                     base_url,
                     token,
                     token_env,
+                    binary,
+                    data_dir,
                 } => {
-                    let token = resolve_optional_secret(token, token_env);
-                    sources.push(Arc::new(OnlineSource::new(
-                        id.clone(),
-                        display_name(name, id),
-                        SourceKind::Qq,
-                        base_url.clone(),
-                        token,
-                    )));
+                    if let Some(binary) = binary {
+                        let data_dir = data_dir
+                            .clone()
+                            .unwrap_or_else(|| format!("{}/hosts/{id}", self.server.data_dir));
+                        match start_managed_host(
+                            id,
+                            Path::new(binary),
+                            Path::new(&data_dir),
+                            "LAETIBEAT_QQ_ADDR",
+                            "LAETIBEAT_QQ_TOKEN",
+                            "LAETIBEAT_QQ_DATA_DIR",
+                            http,
+                        )
+                        .await
+                        {
+                            Ok(host) => {
+                                let base_url = host.base_url.clone();
+                                let token = host.token.clone();
+                                hosts.adopt(host);
+                                tracing::info!(source = %id, %base_url, "managed QQ host attached");
+                                sources.push(Arc::new(OnlineSource::new(
+                                    id.clone(),
+                                    display_name(name, id),
+                                    SourceKind::Qq,
+                                    base_url,
+                                    Some(token),
+                                )));
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    source = %id,
+                                    %error,
+                                    "failed to start managed QQ host"
+                                );
+                            }
+                        }
+                    } else if let Some(base_url) =
+                        base_url.as_deref().filter(|value| !value.trim().is_empty())
+                    {
+                        let token = resolve_optional_secret(token, token_env);
+                        sources.push(Arc::new(OnlineSource::new(
+                            id.clone(),
+                            display_name(name, id),
+                            SourceKind::Qq,
+                            base_url,
+                            token,
+                        )));
+                    } else {
+                        tracing::warn!(
+                            source = %id,
+                            "QQ source needs binary (managed) or base_url (external)"
+                        );
+                    }
                 }
                 SourceConfig::Lx { id, name, .. } => {
                     sources.push(Arc::new(LxSource::new(id.clone(), display_name(name, id))));
@@ -114,7 +216,7 @@ impl AppConfig {
             }
         }
 
-        Ok(sources)
+        Ok(BuiltSources { sources, hosts })
     }
 }
 
@@ -165,21 +267,33 @@ pub enum SourceConfig {
         id: String,
         #[serde(default)]
         name: Option<String>,
-        base_url: String,
+        #[serde(default)]
+        base_url: Option<String>,
         #[serde(default)]
         token: Option<String>,
         #[serde(default)]
         token_env: Option<String>,
+        /// managed 模式：server 拉起的 host 二进制。
+        #[serde(default)]
+        binary: Option<String>,
+        /// managed 模式的数据目录；默认 `{server.data_dir}/hosts/{id}`。
+        #[serde(default)]
+        data_dir: Option<String>,
     },
     Qq {
         id: String,
         #[serde(default)]
         name: Option<String>,
-        base_url: String,
+        #[serde(default)]
+        base_url: Option<String>,
         #[serde(default)]
         token: Option<String>,
         #[serde(default)]
         token_env: Option<String>,
+        #[serde(default)]
+        binary: Option<String>,
+        #[serde(default)]
+        data_dir: Option<String>,
     },
     Lx {
         id: String,
@@ -264,9 +378,11 @@ mod tests {
         SourceConfig::Netease {
             id: id.to_string(),
             name: None,
-            base_url: "http://127.0.0.1:1".to_string(),
+            base_url: Some("http://127.0.0.1:1".to_string()),
             token: None,
             token_env: None,
+            binary: None,
+            data_dir: None,
         }
     }
 
@@ -277,27 +393,46 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rejects_duplicate_source_ids() {
+    #[tokio::test]
+    async fn rejects_duplicate_source_ids() {
         let config = config_with(vec![netease("same"), netease("same")]);
-        assert!(config.build_sources().is_err());
+        assert!(config.build_sources(&reqwest::Client::new()).await.is_err());
     }
 
-    #[test]
-    fn rejects_empty_source_id() {
+    #[tokio::test]
+    async fn rejects_empty_source_id() {
         let config = config_with(vec![netease("   ")]);
-        assert!(config.build_sources().is_err());
+        assert!(config.build_sources(&reqwest::Client::new()).await.is_err());
     }
 
-    #[test]
-    fn rejects_nul_in_source_id() {
+    #[tokio::test]
+    async fn rejects_nul_in_source_id() {
         let config = config_with(vec![netease("bad\0id")]);
-        assert!(config.build_sources().is_err());
+        assert!(config.build_sources(&reqwest::Client::new()).await.is_err());
     }
 
-    #[test]
-    fn accepts_unique_source_ids() {
+    #[tokio::test]
+    async fn accepts_unique_source_ids() {
         let config = config_with(vec![netease("a"), netease("b")]);
-        assert_eq!(config.build_sources().unwrap().len(), 2);
+        let built = config.build_sources(&reqwest::Client::new()).await.unwrap();
+        assert_eq!(built.sources.len(), 2);
+        assert_eq!(built.hosts.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn skips_missing_managed_host_binary() {
+        let config = config_with(vec![SourceConfig::Netease {
+            id: "managed".to_string(),
+            name: None,
+            base_url: None,
+            token: None,
+            token_env: None,
+            binary: Some("/definitely/missing/laetibeat_netease_host".to_string()),
+            data_dir: Some("/tmp/laetibeat-test-managed-host".to_string()),
+        }]);
+
+        let built = config.build_sources(&reqwest::Client::new()).await.unwrap();
+        assert!(built.sources.is_empty());
+        assert_eq!(built.hosts.len(), 0);
     }
 }

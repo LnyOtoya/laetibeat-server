@@ -26,21 +26,28 @@ auth = "api_key"
 # 密钥从环境变量读取；也可以临时用 secret = "..."
 secret_env = "NAVIDROME_API_KEY"
 
-# 网易云音乐（通过 laetibeat_netease_host）
+# 网易云音乐
 [[sources]]
 id = "netease-default"
 kind = "netease"
 name = "网易云音乐"
-base_url = "http://127.0.0.1:18081"
-token_env = "NETEASE_HOST_TOKEN"
+# managed：server 拉起 host，推荐用于 Embedded
+binary = "../laetibeat/target/debug/laetibeat_netease_host"
+data_dir = "./data/netease"
+# external：连接已经启动的 host（与 managed 二选一）
+# base_url = "http://127.0.0.1:18081"
+# token_env = "NETEASE_HOST_TOKEN"
 
 # QQ 音乐占位（host 已有搜索/URL/歌词/歌单读取；收藏等尚未补全）
 [[sources]]
 id = "qq-default"
 kind = "qq"
 name = "QQ 音乐"
-base_url = "http://127.0.0.1:18082"
-token_env = "QQ_HOST_TOKEN"
+# binary = "../laetibeat/target/debug/laetibeat_qq_host"
+# data_dir = "./data/qq"
+# 或者 external：
+# base_url = "http://127.0.0.1:18082"
+# token_env = "QQ_HOST_TOKEN"
 
 # 洛雪音源占位（运行时接入在后续里程碑）
 [[sources]]

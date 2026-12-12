@@ -34,6 +34,7 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "service": "laetibeat-server",
         "version": env!("CARGO_PKG_VERSION"),
         "profile": state.config.server.profile,
+        "managed_hosts": state.hosts.len(),
     }))
 }
 
@@ -306,6 +307,7 @@ mod tests {
 
     use crate::auth::Auth;
     use crate::config::{AppConfig, ServerConfig};
+    use crate::host::HostManager;
     use crate::state::AppState;
 
     async fn mock_stream(State(counter): State<Arc<AtomicUsize>>) -> Response {
@@ -414,6 +416,7 @@ mod tests {
             auth: Auth::new(None),
             config: Arc::new(config),
             http: reqwest::Client::new(),
+            hosts: HostManager::new(),
         };
         let app = router(state);
 

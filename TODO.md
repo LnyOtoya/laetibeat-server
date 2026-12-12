@@ -110,9 +110,10 @@ M1 验证记录（2026-12-12）：
 - [x] 用 `laetibeat_netease_host` 跑通 external host 模式。
 - [x] 验证 Referer/UA、试听 `is_preview`、`scrobble_eligible`。
 - [x] `/v1/stream` 对上游 403/过期 URL 重解析一次（token 原地刷新 + mock upstream 集成测试）。
-- [ ] 支持 managed host：server 拉起 host、读 listen 行、健康检查、退出回收。
+- [x] 支持 managed host：server 拉起 host、读 listen 行、健康检查、退出回收。
 - [x] 默认 320k 验证：非 VIP 返回 320k 全曲；VIP 无 Cookie 时返回 128k 试听。
 - [ ] per-source 音质覆盖。
+- [ ] managed host 异常退出自动重启（当前只启动一次，status 会变 offline）。
 - [ ] 在线源 `track` 详情：host 没有 song detail 端点，当前返回 501。
 - [ ] 网易云登录 / 扫码：无 Cookie 时 VIP 曲目只能是试听。
 
@@ -127,6 +128,10 @@ M2 验证记录（2026-12-12）：
 - `delivery=proxy`：省略 direct，只返回 `/v1/stream`。
 - 代理流 Range 206；`ffprobe` 识别 MP3 320k；直链需使用完整 UA/Referer，UA 缩短会导致响应截断。
 - 歌词接口返回 LRC；封面 URL 可直接访问。
+- managed host：配置 `binary` + `data_dir`，server 自动拉起 host，随机端口、自动 token、health 通过后挂到 source。
+- `/v1/health` 返回 `managed_hosts=1`；搜索/解析/代理流都走 managed host。
+- 对 server 发送 SIGTERM 后，server 正常退出 0，host 子进程被回收。
+- host 二进制缺失时只 warn 并跳过该 source，server 仍可启动。
 
 ### M3：洛雪 fallback
 
@@ -286,3 +291,4 @@ GET  /v1/stream/{token}
 - 2026-12-12：补 playback policy 单元测试：`delivery=proxy` 省略 direct；`auto` 使用 adapter 的 `enforce_https`。
 - 2026-12-12：M2 external host 验证：网易云非 VIP 320k 全曲、VIP 128k 试听、LRC 歌词、代理 Range、direct 完整 headers。记录：直链必须使用完整 UA/Referer。
 - 2026-12-12：`/v1/stream` 增加上游 401/403/410 自动重解析一次；`StreamTarget` 记录 source/native/quality；补 mock upstream 集成测试。
+- 2026-12-12：M2 managed host：`host.rs` 负责 spawn、读取 listen 行、health check、parent watchdog、SIGTERM 回收；`/v1/health` 暴露 `managed_hosts`；config 支持 `binary` + `data_dir`。真实网易云 host 验证通过，server 退出后 host 进程被回收。
