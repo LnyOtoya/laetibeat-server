@@ -10,10 +10,12 @@ use laetibeat_domain::{
 };
 use laetibeat_lx::{LxMusicInfo, LxSourceEntry, LxSourceManager, LxSourceStatus};
 use serde::Serialize;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(25);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+const COMMAND_QUEUE: usize = 32;
 
 /// 暴露给 HTTP 面板/API 的 LX 脚本信息。
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +53,15 @@ enum LxCommand {
         priority: Option<i32>,
         reply: oneshot::Sender<Result<LxScriptInfo, String>>,
     },
+    Remove {
+        id: String,
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
+    Lyric {
+        platform: String,
+        info: LxMusicInfo,
+        reply: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
 }
 
 /// 洛雪音源宿主。
@@ -62,7 +73,7 @@ enum LxCommand {
 pub struct LxSource {
     id: String,
     name: String,
-    tx: tokio_mpsc::UnboundedSender<LxCommand>,
+    tx: tokio_mpsc::Sender<LxCommand>,
 }
 
 impl LxSource {
@@ -76,7 +87,7 @@ impl LxSource {
         let root = root.into();
 
         let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
-        let (tx, rx) = tokio_mpsc::unbounded_channel();
+        let (tx, rx) = tokio_mpsc::channel(COMMAND_QUEUE);
         let thread_name = format!("laetibeat-lx-{id}");
 
         std::thread::Builder::new()
@@ -99,14 +110,23 @@ impl LxSource {
         }
     }
 
+    fn send_command(&self, command: LxCommand) -> Result<(), SourceError> {
+        self.tx.try_send(command).map_err(|error| match error {
+            TrySendError::Full(_) => {
+                SourceError::unavailable("LX worker queue is full").with_source(self.id.clone())
+            }
+            TrySendError::Closed(_) => {
+                SourceError::unavailable("LX worker has stopped").with_source(self.id.clone())
+            }
+        })
+    }
+
     async fn request_control<T: Send>(
         &self,
         build: impl FnOnce(oneshot::Sender<Result<T, String>>) -> LxCommand,
     ) -> Result<T, SourceError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(build(reply_tx)).map_err(|_| {
-            SourceError::unavailable("LX worker has stopped").with_source(self.id.clone())
-        })?;
+        self.send_command(build(reply_tx))?;
 
         let result = tokio::time::timeout(CONTROL_TIMEOUT, reply_rx)
             .await
@@ -147,11 +167,100 @@ impl LxSource {
         })
         .await
     }
+
+    pub async fn remove_script(&self, id: &str) -> Result<bool, SourceError> {
+        self.request_control(|reply| LxCommand::Remove {
+            id: id.to_string(),
+            reply,
+        })
+        .await
+    }
+
+    pub async fn resolve_lyric_fallback(
+        &self,
+        platform: &str,
+        native_id: &str,
+        metadata: &TrackMetadata,
+    ) -> Result<LyricDocument, SourceError> {
+        let info = music_info(platform, native_id, metadata);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_command(LxCommand::Lyric {
+            platform: platform.to_string(),
+            info,
+            reply: reply_tx,
+        })?;
+
+        let value = tokio::time::timeout(CONTROL_TIMEOUT, reply_rx)
+            .await
+            .map_err(|_| {
+                SourceError::unavailable("LX lyric request timed out").with_source(self.id.clone())
+            })?
+            .map_err(|_| {
+                SourceError::internal("LX worker dropped lyric reply").with_source(self.id.clone())
+            })?
+            .map_err(|error| SourceError::upstream(error).with_source(self.id.clone()))?;
+
+        lyric_document_from_value(value, platform, &self.id)
+    }
+}
+
+fn lyric_document_from_value(
+    value: serde_json::Value,
+    platform: &str,
+    source_id: &str,
+) -> Result<LyricDocument, SourceError> {
+    if let Some(text) = value.as_str() {
+        if text.trim().is_empty() {
+            return Err(
+                SourceError::not_found("LX lyric is empty").with_source(source_id.to_string())
+            );
+        }
+        return Ok(LyricDocument {
+            plain: Some(text.to_string()),
+            source: Some(format!("lx:{platform}")),
+            ..Default::default()
+        });
+    }
+
+    let Some(object) = value.as_object() else {
+        return Err(
+            SourceError::upstream("unexpected LX lyric shape").with_source(source_id.to_string())
+        );
+    };
+    let plain = object
+        .get("lyric")
+        .or_else(|| object.get("lrc"))
+        .or_else(|| object.get("text"))
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let translation = object
+        .get("tlyric")
+        .or_else(|| object.get("translation"))
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let romanization = object
+        .get("rlyric")
+        .or_else(|| object.get("romanization"))
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let synced = object.get("lxlyric").cloned();
+
+    if plain.is_none() && translation.is_none() && romanization.is_none() && synced.is_none() {
+        return Err(SourceError::not_found("LX lyric is empty").with_source(source_id.to_string()));
+    }
+
+    Ok(LyricDocument {
+        plain,
+        synced,
+        translation,
+        romanization,
+        source: Some(format!("lx:{platform}")),
+    })
 }
 
 fn lx_worker(
     root: PathBuf,
-    mut rx: tokio_mpsc::UnboundedReceiver<LxCommand>,
+    mut rx: tokio_mpsc::Receiver<LxCommand>,
     init_tx: mpsc::Sender<Result<(), String>>,
 ) {
     let mut manager = match LxSourceManager::open(&root) {
@@ -194,6 +303,20 @@ fn lx_worker(
                 reply,
             } => {
                 let result = update_script(&mut manager, &id, enabled, active, priority);
+                let _ = reply.send(result);
+            }
+            LxCommand::Remove { id, reply } => {
+                let result = manager.remove(&id).map_err(|error| error.to_string());
+                let _ = reply.send(result);
+            }
+            LxCommand::Lyric {
+                platform,
+                info,
+                reply,
+            } => {
+                let result = manager
+                    .resolve_lyric(&platform, &info)
+                    .map_err(|error| error.to_string());
                 let _ = reply.send(result);
             }
         }
@@ -392,9 +515,7 @@ impl MusicSource for LxSource {
                 quality: quality.clone(),
                 reply: reply_tx,
             };
-            self.tx.send(command).map_err(|_| {
-                SourceError::unavailable("LX worker has stopped").with_source(self.id.clone())
-            })?;
+            self.send_command(command)?;
 
             match tokio::time::timeout(RESOLVE_TIMEOUT, reply_rx).await {
                 Ok(Ok(Ok(url))) => {
@@ -433,8 +554,18 @@ impl MusicSource for LxSource {
 
     async fn lyrics(&self, _native_id: &str) -> Result<LyricDocument, SourceError> {
         Err(SourceError::not_implemented(
-            "LX lyric fallback is not implemented yet",
+            "LX native lyrics are not implemented; use lyrics_fallback",
         ))
+    }
+
+    async fn lyrics_fallback(
+        &self,
+        platform: &str,
+        native_id: &str,
+        metadata: &TrackMetadata,
+    ) -> Result<LyricDocument, SourceError> {
+        self.resolve_lyric_fallback(platform, native_id, metadata)
+            .await
     }
 
     async fn track(&self, _native_id: &str) -> Result<TrackSummary, SourceError> {
@@ -459,13 +590,14 @@ mod tests {
  */
 const { EVENT_NAMES, on, send } = globalThis.lx;
 on(EVENT_NAMES.request, ({ source, action }) => {
-  if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'));
   if (source !== 'wy') return Promise.reject(new Error('unexpected source'));
-  return Promise.resolve('https://example.com/lx-test.mp3');
+  if (action === 'musicUrl') return Promise.resolve('https://example.com/lx-test.mp3');
+  if (action === 'lyric') return Promise.resolve({ lyric: '[00:00]hello', tlyric: '[00:00]你好' });
+  return Promise.reject(new Error('unsupported'));
 });
 send(EVENT_NAMES.inited, {
   sources: {
-    wy: { type: 'music', actions: ['musicUrl'], qualitys: ['320k', '128k'] }
+    wy: { type: 'music', actions: ['musicUrl', 'lyric'], qualitys: ['320k', '128k'] }
   }
 });
 "#;
@@ -510,9 +642,20 @@ send(EVENT_NAMES.inited, {
         assert!(!audio.scrobble_eligible);
         assert_eq!(audio.container.as_deref(), Some("mp3"));
 
+        let lyrics = source
+            .resolve_lyric_fallback("wy", "123", &metadata)
+            .await
+            .unwrap();
+        assert_eq!(lyrics.plain.as_deref(), Some("[00:00]hello"));
+        assert_eq!(lyrics.translation.as_deref(), Some("[00:00]你好"));
+
         let scripts = source.list_scripts().await.unwrap();
         assert_eq!(scripts.len(), 1);
         assert!(scripts[0].platforms.contains(&"wy".to_string()));
         assert_eq!(scripts[0].status, "ready");
+
+        let removed = source.remove_script(&scripts[0].id).await.unwrap();
+        assert!(removed);
+        assert!(source.list_scripts().await.unwrap().is_empty());
     }
 }

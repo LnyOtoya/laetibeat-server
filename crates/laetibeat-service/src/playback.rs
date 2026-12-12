@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use laetibeat_domain::{
     Delivery, DeliveryMode, DirectPlayback, ErrorCode, MusicSource, PlaybackPlan, ProxyPlayback,
-    ResolvedAudio, SourceError, SourceKind, TrackMetadata, TrackRef,
+    ResolutionStep, ResolvedAudio, SourceError, SourceKind, TrackMetadata, TrackRef,
 };
 use uuid::Uuid;
 
@@ -124,17 +124,42 @@ impl PlaybackService {
 
         let mut actual_source_id = track_ref.source_id.clone();
         let mut active_fallback: Option<FallbackTarget> = None;
+        let mut resolution_trace: Vec<ResolutionStep> = Vec::new();
 
+        let primary_started = Instant::now();
         let mut resolved = match source
             .resolve(&track_ref.native_id, requested_quality)
             .await
         {
-            Ok(resolved) => resolved,
+            Ok(resolved) => {
+                let stage = if resolved.is_preview {
+                    "native_preview"
+                } else {
+                    "native"
+                };
+                resolution_trace.push(ResolutionStep {
+                    stage: stage.to_string(),
+                    source_id: track_ref.source_id.clone(),
+                    elapsed_ms: primary_started.elapsed().as_millis() as u64,
+                    ok: true,
+                    error: None,
+                });
+                resolved
+            }
             Err(primary_error) => {
+                resolution_trace.push(ResolutionStep {
+                    stage: "native".to_string(),
+                    source_id: track_ref.source_id.clone(),
+                    elapsed_ms: primary_started.elapsed().as_millis() as u64,
+                    ok: false,
+                    error: Some(primary_error.message.clone()),
+                });
+
                 if should_try_lx_fallback(registry, &source, &primary_error, metadata) {
                     let Some(metadata) = metadata else {
                         return Err(primary_error);
                     };
+                    let fallback_started = Instant::now();
                     match resolve_with_lx(registry, &source, track_ref, metadata, requested_quality)
                         .await
                     {
@@ -144,9 +169,26 @@ impl PlaybackService {
                                 platform: source.lx_platform().unwrap_or_default().to_string(),
                                 metadata: metadata.clone(),
                             });
+                            resolution_trace.push(ResolutionStep {
+                                stage: "lx_fallback".to_string(),
+                                source_id: actual_source_id.clone(),
+                                elapsed_ms: fallback_started.elapsed().as_millis() as u64,
+                                ok: true,
+                                error: None,
+                            });
                             audio
                         }
                         Err(fallback_error) => {
+                            resolution_trace.push(ResolutionStep {
+                                stage: "lx_fallback".to_string(),
+                                source_id: registry
+                                    .first_of_kind(SourceKind::Lx)
+                                    .map(|source| source.id().to_string())
+                                    .unwrap_or_default(),
+                                elapsed_ms: fallback_started.elapsed().as_millis() as u64,
+                                ok: false,
+                                error: Some(fallback_error.message.clone()),
+                            });
                             return Err(fallback_exhausted(
                                 &primary_error,
                                 &fallback_error,
@@ -169,6 +211,7 @@ impl PlaybackService {
                         "primary returned preview, but no LX source is configured"
                     );
                 } else {
+                    let fallback_started = Instant::now();
                     match resolve_with_lx(registry, &source, track_ref, metadata, requested_quality)
                         .await
                     {
@@ -178,9 +221,26 @@ impl PlaybackService {
                                 platform: platform.to_string(),
                                 metadata: metadata.clone(),
                             });
+                            resolution_trace.push(ResolutionStep {
+                                stage: "lx_fallback".to_string(),
+                                source_id: actual_source_id.clone(),
+                                elapsed_ms: fallback_started.elapsed().as_millis() as u64,
+                                ok: true,
+                                error: None,
+                            });
                             resolved = audio;
                         }
                         Err(fallback_error) => {
+                            resolution_trace.push(ResolutionStep {
+                                stage: "lx_fallback".to_string(),
+                                source_id: registry
+                                    .first_of_kind(SourceKind::Lx)
+                                    .map(|source| source.id().to_string())
+                                    .unwrap_or_default(),
+                                elapsed_ms: fallback_started.elapsed().as_millis() as u64,
+                                ok: false,
+                                error: Some(fallback_error.message.clone()),
+                            });
                             return Err(SourceError::new(
                                 ErrorCode::FallbackExhausted,
                                 format!(
@@ -278,6 +338,7 @@ impl PlaybackService {
             bitrate: resolved.bitrate,
             expires_at_ms: Some(expires_at_ms),
             seekable: resolved.seekable,
+            resolution_trace,
         })
     }
 
@@ -794,6 +855,13 @@ mod tests {
         assert!(!plan.scrobble_eligible);
         assert!(plan.proxy.is_some());
         assert_eq!(lx.calls.load(Ordering::SeqCst), 1);
+        let stages: Vec<_> = plan
+            .resolution_trace
+            .iter()
+            .map(|step| step.stage.as_str())
+            .collect();
+        assert_eq!(stages, vec!["native_preview", "lx_fallback"]);
+        assert!(plan.resolution_trace.iter().all(|step| step.ok));
 
         let token = plan
             .proxy

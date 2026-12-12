@@ -55,6 +55,17 @@ pub struct ProxyPlayback {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolutionStep {
+    /// native / native_preview / lx_fallback
+    pub stage: String,
+    pub source_id: String,
+    pub elapsed_ms: u64,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaybackPlan {
     pub track_ref: TrackRef,
     /// 服务端建议优先尝试的方式。
@@ -77,6 +88,8 @@ pub struct PlaybackPlan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
     pub seekable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolution_trace: Vec<ResolutionStep>,
 }
 
 /// 音源适配器解析出的原始播放信息，尚未加入服务端 proxy。

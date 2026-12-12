@@ -42,6 +42,19 @@ pub trait MusicSource: Send + Sync {
         ))
     }
 
+    /// 原生歌词失败时，用 LX 同平台解析歌词。
+    async fn lyrics_fallback(
+        &self,
+        platform: &str,
+        native_id: &str,
+        metadata: &TrackMetadata,
+    ) -> Result<LyricDocument, SourceError> {
+        let _ = (platform, native_id, metadata);
+        Err(SourceError::not_implemented(
+            "LX lyric fallback is not implemented for this source",
+        ))
+    }
+
     /// 返回封面字节。客户端通过服务端封面代理访问，不直接接触上游凭据。
     async fn cover(&self, cover_id: &str, size: Option<i32>) -> Result<Vec<u8>, SourceError> {
         let _ = (cover_id, size);

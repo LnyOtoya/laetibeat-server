@@ -8,8 +8,8 @@ use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use laetibeat_domain::{decode_pair, Delivery, SourceInfo, TrackRef};
-use laetibeat_service::StreamTarget;
+use laetibeat_domain::{decode_pair, Delivery, LyricDocument, SourceInfo, TrackRef};
+use laetibeat_service::{LyricsService, StreamTarget};
 use laetibeat_sources::{LxScriptInfo, LxSource};
 use serde::Deserialize;
 use serde_json::json;
@@ -23,7 +23,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sources", get(sources))
         .route("/v1/search", get(search))
         .route("/v1/tracks/{reference}", get(track))
-        .route("/v1/tracks/{reference}/lyrics", get(lyrics))
+        .route(
+            "/v1/tracks/{reference}/lyrics",
+            get(lyrics).post(lyrics_with_metadata),
+        )
         .route("/v1/cover/{reference}", get(cover))
         .route("/v1/playback/resolve", post(playback_resolve))
         .route("/v1/stream/{token}", get(stream))
@@ -33,7 +36,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/v1/sources/{source_id}/lx/scripts/{script_id}",
-            patch(lx_update_script),
+            patch(lx_update_script).delete(lx_delete_script),
         )
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .with_state(state)
@@ -123,6 +126,20 @@ async fn lx_update_script(
     .map_err(ApiError::from_source)
 }
 
+async fn lx_delete_script(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((source_id, script_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.auth.check(&headers)?;
+    let lx = lx_source(&state, &source_id)?;
+    let removed = lx
+        .remove_script(&script_id)
+        .await
+        .map_err(ApiError::from_source)?;
+    Ok(Json(json!({ "removed": removed })))
+}
+
 #[derive(Debug, Deserialize)]
 struct SearchQuery {
     #[serde(default)]
@@ -188,12 +205,28 @@ async fn lyrics(
 ) -> Result<Json<laetibeat_domain::LyricDocument>, ApiError> {
     state.auth.check(&headers)?;
     let track_ref = parse_track_ref(&reference)?;
-    let source = state.registry.get(&track_ref.source_id).ok_or_else(|| {
-        ApiError::not_found(format!("source not configured: {}", track_ref.source_id))
-    })?;
 
-    source
-        .lyrics(&track_ref.native_id)
+    LyricsService::get(&state.registry, &track_ref, None)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_source)
+}
+
+#[derive(Debug, Deserialize)]
+struct LyricsRequest {
+    #[serde(default)]
+    metadata: Option<laetibeat_domain::TrackMetadata>,
+}
+
+async fn lyrics_with_metadata(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(reference): Path<String>,
+    Json(request): Json<LyricsRequest>,
+) -> Result<Json<LyricDocument>, ApiError> {
+    state.auth.check(&headers)?;
+    let track_ref = parse_track_ref(&reference)?;
+    LyricsService::get(&state.registry, &track_ref, request.metadata.as_ref())
         .await
         .map(Json)
         .map_err(ApiError::from_source)

@@ -18,6 +18,6 @@ pub use model::{
 };
 pub use playback::{
     Delivery, DeliveryMode, DirectPlayback, PlaybackOrigin, PlaybackPlan, ProxyPlayback,
-    ResolvedAudio,
+    ResolutionStep, ResolvedAudio,
 };
 pub use source::MusicSource;
